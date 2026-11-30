@@ -7,7 +7,7 @@
 ---
 
 ## 📌 สรุปสถานะระบบและงานคงค้างสำหรับ Session ถัดไป (Checkpoint: 2026-11-30)
-- **สถานะ Git:** อัปเกรดระบบความปลอดภัย **CIAM Spoke Enterprise Integration Specification v2.15.0** ครบทั้ง 3 Phases พร้อมทดสอบผ่าน 100%
+- **สถานะ Git:** ล่าสุดที่ `origin/main` (`commit: 8bcc1e6`) ไม่มีไฟล์ค้าง (อัปเกรด **CIAM Spoke Enterprise Integration Specification v2.15.0** ครบทั้ง 3 Phases พร้อมทดสอบผ่าน 20/20 Assertions)
 - **สถานะ Local Development Server:** รันเป็น Background Daemon อยู่บน `http://localhost:8080/` (Health Check: `200 OK`)
 - **การเปลี่ยนแปลงและฟีเจอร์ที่ทำสำเร็จในรอบนี้ (Update 25):**
   1. **Update 25 (CIAM v2.15.0 Full Compliance — Zero Production Regression):**
@@ -15,8 +15,9 @@
      - **Phase 2 (3-Layer Bot Defense & Configurable Dual-Timer Idle Timeout):** ติดตั้ง Layer 1 (10 req/60s + Corporate Whitelist + `Retry-After`), Layer 2 (`corporate_fax`, `security_honey` silent 401), Layer 3 (`< 400ms` timing guard) บน `/login`; เพิ่มตัวตั้งค่า `ciam_idle_timeout_minutes` (ค่าเริ่มต้น `60` นาทีเพื่อคงพฤติกรรม Production เดิม ปรับเป็น `30`/`60`/`120` ได้ในหน้า Settings) และ `ciam_idle_warning_seconds` (`60` วินาที) พร้อม Server-side Guard (`@app.before_request`), `POST /api/auth/keep-alive`, Warning Countdown Modal และแบนเนอร์ `?reason=idle_timeout` บน `login.html`
      - **Phase 3 (Local Password Policy 8–16 Chars & 90-Day Rotation):** เพิ่ม `users.password_changed_at` และ `users.must_change_password` (ตั้ง `FALSE` สำหรับบัญชีเดิมเพื่อไม่ให้ผู้ใช้ Production ติดล็อกทันทีหลัง Deploy และยกเว้นบัญชี AD/SSO 100%), ปรับเกณฑ์รหัสผ่านเป็น 8–16 ตัวอักษร + ห้ามมี Username + Checklist 6 ข้อแบบเรียลไทม์ พร้อม Interception เฉพาะบัญชี Local ที่ครบกำหนด
 - **สิ่งที่จะทำต่อในรอบถัดไป:**
-  1. ทดสอบการสร้าง/บันทึกใบเสนอราคาจริงที่มีสินค้าแถมหลายชนิดร่วมกับโปรโมชั่นในหน้า UI Create/Edit QT
-  2. ตรวจสอบการเชื่อมต่อ SAP B1 Service Layer บน VPS เมื่อทีม Network ตรวจสอบ Cloudflare Tunnel / Origin Gateway เรียบร้อยแล้ว
+  1. Deploy Update 25 บน VPS Production (`srv832658`) พร้อม Backup ฐานข้อมูล, Rebuild `web`, รัน `scripts/migrate_ciam_v2_15.py` และพิจารณาปรับ `ciam_idle_timeout_minutes` (เช่น 30 หรือ 60 นาที) ในหน้า Settings
+  2. ทดสอบการสร้าง/บันทึกใบเสนอราคาจริงที่มีสินค้าแถมหลายชนิดร่วมกับโปรโมชั่นในหน้า UI Create/Edit QT
+  3. ตรวจสอบการเชื่อมต่อ SAP B1 Service Layer บน VPS เมื่อทีม Network ตรวจสอบ Cloudflare Tunnel / Origin Gateway เรียบร้อยแล้ว
 
 ---
 
