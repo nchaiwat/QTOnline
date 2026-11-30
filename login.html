@@ -371,6 +371,11 @@
         }
 
         /* Mobile responsive */
+        .mobile-sso-wrap {
+            display: none;
+            margin-top: 16px;
+        }
+
         @media (max-width: 900px) {
             .brand-side {
                 display: none;
@@ -378,6 +383,16 @@
 
             .form-side {
                 flex: 1;
+            }
+        }
+
+        @media (max-width: 768px) {
+            .desktop-sso-wrap {
+                display: none !important;
+            }
+
+            .mobile-sso-wrap.sso-visible {
+                display: block !important;
             }
         }
     </style>
@@ -403,6 +418,9 @@
                 </div>
 
                 <div id="errorAlert" class="alert"></div>
+                <div id="idleTimeoutAlert" class="alert-warning">
+                    <strong>เซสชันหมดอายุ (Idle Timeout):</strong> เซสชันของคุณหมดอายุเนื่องจากไม่มีการใช้งานระบบเกินระยะเวลาที่กำหนด กรุณาเข้าสู่ระบบใหม่อีกครั้ง
+                </div>
                 <div id="breakGlassAlert" class="alert-warning" {% if break_glass_active %}style="display: block;"{% endif %}>
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display: inline-block; vertical-align: middle; margin-right: 4px;"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" x2="12" y1="9" y2="13"/><line x1="12" x2="12.01" y1="17" y2="17"/></svg>
                     <strong>โหมดฉุกเฉิน (Break-Glass Active):</strong> กรุณาเข้าใช้งานด้วยชื่อผู้ใช้และรหัสผ่านตรง
@@ -441,12 +459,29 @@
                         </div>
                     </div>
 
-                    <input type="text" id="website" style="display:none;" autocomplete="off" tabindex="-1">
+                    <!-- Spec F.3: Invisible Anti-Bot Honeypot Decoy Fields -->
+                    <div style="position: absolute; left: -9999px; top: 0; opacity: 0; height: 0; width: 0; overflow: hidden; pointer-events: none; user-select: none;" aria-hidden="true" tabindex="-1">
+                        <label for="corporate_fax">Corporate Fax</label>
+                        <input type="text" id="corporate_fax" name="corporate_fax" tabindex="-1" autocomplete="new-password">
+                        <label for="security_honey">Security Code</label>
+                        <input type="text" id="security_honey" name="security_honey" tabindex="-1" autocomplete="new-password">
+                    </div>
 
                     <button type="submit" class="login-btn" id="loginBtn">
                         <span>Login</span>
                     </button>
                 </form>
+
+                <!-- Spec 5.2: Mobile Secondary SSO Option (shown below form only on mobile when SSO active) -->
+                <div id="mobileSsoWrap" class="mobile-sso-wrap {% if not break_glass_active and (sso_enabled is not defined or sso_enabled) %}sso-visible{% endif %}">
+                    <div class="sso-divider">
+                        <span>หรือเข้าสู่ระบบด้วย</span>
+                    </div>
+                    <button type="button" class="sso-btn" onclick="handleCiamSsoLogin()" style="background: #f1f5f9; color: #334155; border: 1px solid var(--border); box-shadow: none;">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+                        <span>เข้าสู่ระบบด้วย Window Asia SSO</span>
+                    </button>
+                </div>
 
                 <div class="qr-section">
                     <button type="button" class="secondary-btn" id="toggleQrBtn">
@@ -518,6 +553,9 @@
             });
         }
 
+        // Spec F.4: Form render timestamp for Submission Velocity & Timing Guard
+        const formRenderTs = Date.now();
+
         // Login Submit
         document.getElementById('loginForm').addEventListener('submit', async (e) => {
             e.preventDefault();
@@ -531,13 +569,20 @@
 
             const username = document.getElementById('username').value;
             const password = document.getElementById('password').value;
-            const website = document.getElementById('website').value;
+            const corporateFax = document.getElementById('corporate_fax')?.value || '';
+            const securityHoney = document.getElementById('security_honey')?.value || '';
 
             try {
                 const res = await fetch('/login', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ username, password, website })
+                    body: JSON.stringify({
+                        username,
+                        password,
+                        corporate_fax: corporateFax || undefined,
+                        security_honey: securityHoney || undefined,
+                        form_render_ts: formRenderTs
+                    })
                 });
 
                 let data = null;
@@ -554,9 +599,15 @@
                 }
 
                 if (data && data.success) {
-                    window.location.href = '/';
+                    const urlParams = new URLSearchParams(window.location.search);
+                    const redir = urlParams.get('redirect_uri');
+                    if (redir && redir.startsWith('/') && !redir.startsWith('//') && !redir.startsWith('/login')) {
+                        window.location.href = redir;
+                    } else {
+                        window.location.href = '/';
+                    }
                 } else {
-                    let errMsg = (data && data.error) ? data.error : 'Login failed';
+                    let errMsg = (data && (data.error || data.detail)) ? (data.error || data.detail) : 'Login failed';
                     alert.textContent = errMsg;
                     alert.style.display = 'block';
                     btn.disabled = false;
@@ -585,17 +636,27 @@
             });
         }
 
-        // CIAM Spec v2.7.0 SSO Client Integration
+        // CIAM Spec v2.15.0 SSO Client Integration & Idle Timeout Banner
         async function initSsoConfig() {
-            // Check URL for error params (e.g. from failed callback)
             const urlParams = new URLSearchParams(window.location.search);
             const errParam = urlParams.get('error');
+            const reasonParam = urlParams.get('reason');
+            const idleAlert = document.getElementById('idleTimeoutAlert');
+
+            if (reasonParam === 'idle_timeout' || reasonParam === 'session_ttl') {
+                if (idleAlert) {
+                    if (reasonParam === 'session_ttl') {
+                        idleAlert.innerHTML = '<strong>เซสชันหมดอายุ (Session TTL):</strong> เซสชันของคุณครบกำหนดเวลาสูงสุดแล้ว กรุณาเข้าสู่ระบบใหม่อีกครั้ง';
+                    }
+                    idleAlert.style.display = 'block';
+                }
+            }
+
             if (errParam) {
                 if (alertBox) {
                     alertBox.textContent = decodeURIComponent(errParam);
                     alertBox.style.display = 'block';
                 }
-                // Clear error from URL query bar so user isn't stuck seeing error on manual reload
                 try {
                     window.history.replaceState({}, document.title, window.location.pathname);
                 } catch(e) {}
@@ -606,15 +667,19 @@
                 if (res.ok) {
                     const data = await res.json();
                     const dWrap = document.getElementById('desktopSsoWrap');
+                    const mWrap = document.getElementById('mobileSsoWrap');
                     const bgAlert = document.getElementById('breakGlassAlert');
                     if (data.break_glass_active) {
                         if (bgAlert) bgAlert.style.display = 'block';
                         if (dWrap) dWrap.style.display = 'none';
+                        if (mWrap) mWrap.classList.remove('sso-visible');
                     } else if (data.sso_enabled) {
                         if (dWrap) dWrap.style.display = 'block';
+                        if (mWrap) mWrap.classList.add('sso-visible');
                         if (bgAlert) bgAlert.style.display = 'none';
                     } else {
                         if (dWrap) dWrap.style.display = 'none';
+                        if (mWrap) mWrap.classList.remove('sso-visible');
                     }
                 }
             } catch (e) {

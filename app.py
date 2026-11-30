@@ -34,6 +34,7 @@ import mimetypes
 import uuid
 import re
 import secrets
+import time
 
 APP_VERSION = "1.7.4"  # Performance optimization and CIAM integration
 from flask import (
@@ -112,7 +113,16 @@ from models import (
 )
 
 from utils_ciam import (
+    CIAM_FRAMEWORK_VERSION,
+    PROTECTED_ADMIN_ACCOUNTS,
     get_ciam_config,
+    invalidate_ciam_config_cache,
+    normalize_spoke_role,
+    extract_client_ip,
+    extract_ciam_origin_ip,
+    spoke_rate_limiter,
+    validate_password_complexity,
+    is_local_password_expired,
     test_ciam_connection,
     generate_pkce_codes,
     exchange_oauth_code,
@@ -361,6 +371,140 @@ def load_user(user_id):
         return None
 
 
+def _clear_auth_cookies(response):
+    """Clear Flask-Login remember_token and session cookies so user isn't silently re-logged in."""
+    remember_cookie_name = app.config.get("REMEMBER_COOKIE_NAME", "remember_token")
+    session_cookie_name = app.config.get("SESSION_COOKIE_NAME", "session")
+    response.delete_cookie(remember_cookie_name, path="/")
+    response.delete_cookie(session_cookie_name, path="/")
+    if app.config.get("REMEMBER_COOKIE_DOMAIN"):
+        response.delete_cookie(remember_cookie_name, domain=app.config.get("REMEMBER_COOKIE_DOMAIN"), path="/")
+    if app.config.get("SESSION_COOKIE_DOMAIN"):
+        response.delete_cookie(session_cookie_name, domain=app.config.get("SESSION_COOKIE_DOMAIN"), path="/")
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    return response
+
+
+@app.before_request
+def ciam_enterprise_session_guard():
+    """
+    Spec H (v2.15.0) & Spec G (v2.12.0):
+    1. Dual-Timer Session Management (Hard TTL + Configurable Sliding Idle Timeout)
+    2. Forced Local Password Change Interception (when must_change_password=True and use_ad_auth=False)
+    Exempts public, Customer Portal (/p/, /api/p/), SSO, and M2M Directory endpoints.
+    """
+    path = request.path or "/"
+    exempt_prefixes = (
+        "/login",
+        "/logout",
+        "/health",
+        "/qrcode",
+        "/company-logo.png",
+        "/static/",
+        "/product-images/",
+        "/uploads/",
+        "/p/",
+        "/api/p/",
+        "/auth/",
+        "/api/auth/sso/",
+        "/api/v1/directory/",
+        "/api/directory/",
+    )
+    if path.startswith(exempt_prefixes):
+        return None
+
+    if not current_user.is_authenticated:
+        return None
+
+    cfg = get_ciam_config()
+    now_ts = int(time.time())
+    idle_limit_sec = int(cfg.get("ciam_idle_timeout_minutes", 60)) * 60
+    hard_limit_sec = int(cfg.get("ciam_session_ttl_minutes", 480)) * 60
+
+    # Gracefully initialize existing sessions after deploy so nobody gets abruptly kicked
+    if "login_at" not in session:
+        session["login_at"] = now_ts
+    if "last_activity_at" not in session:
+        session["last_activity_at"] = now_ts
+
+    login_at = int(session.get("login_at", now_ts))
+    last_activity = int(session.get("last_activity_at", now_ts))
+
+    expired_reason = None
+    if (now_ts - last_activity) > idle_limit_sec:
+        expired_reason = "idle_timeout"
+    elif (now_ts - login_at) > hard_limit_sec:
+        expired_reason = "session_ttl"
+
+    if expired_reason:
+        username = getattr(current_user, "username", "unknown")
+        client_ip = extract_client_ip(request)
+        idle_mins = cfg.get("ciam_idle_timeout_minutes", 60)
+        ttl_mins = cfg.get("ciam_session_ttl_minutes", 480)
+        msg = (
+            f"ระบบตัดเซสชันและออกจากระบบอัตโนมัติเนื่องจากไม่มีการใช้งานเกิน {idle_mins} นาที (Idle Timeout)"
+            if expired_reason == "idle_timeout"
+            else f"เซสชันหมดอายุตามกำหนดเวลาสูงสุด {ttl_mins} นาที (Session TTL)"
+        )
+        TransactionLog.log(
+            category="ciam_sso",
+            action="session_idle_timeout" if expired_reason == "idle_timeout" else "session_ttl_expired",
+            status="info",
+            ip_address=client_ip,
+            message=msg,
+            details={"idle_minutes": idle_mins, "ttl_minutes": ttl_mins, "user": username, "reason": expired_reason},
+            triggered_by="system:idle_timeout" if expired_reason == "idle_timeout" else "system:session_ttl",
+        )
+        logout_user()
+        session.clear()
+
+        if path.startswith("/api/") or request.is_json or "application/json" in request.headers.get("Accept", ""):
+            resp = make_response(
+                jsonify({
+                    "success": False,
+                    "error": msg,
+                    "reason": expired_reason,
+                }),
+                401,
+            )
+        else:
+            resp = make_response(
+                redirect(url_for("login", reason=expired_reason, redirect_uri=request.full_path.rstrip("?")))
+            )
+        resp.headers["X-Session-Expired"] = expired_reason
+        return _clear_auth_cookies(resp)
+
+    # Sliding activity reset: skip passive background notification polling
+    is_passive_poll = (
+        path == "/api/notifications"
+        or request.headers.get("X-Passive-Poll") == "1"
+    )
+    if not is_passive_poll:
+        session["last_activity_at"] = now_ts
+
+    # Spec G: Forced Local Password Change Interception (Local accounts only; AD/SSO exempt)
+    is_local_account = not getattr(current_user, "use_ad_auth", True)
+    is_sso_session = bool(session.get("is_sso", False)) or session.get("auth_provider") == "ciam_sso"
+    if is_local_account and not is_sso_session and getattr(current_user, "must_change_password", False):
+        allowed_during_pw_change = (
+            "/",
+            "/api/current_user",
+            "/api/change_password",
+            "/api/auth/local/change-password",
+            "/api/auth/keep-alive",
+        )
+        if path not in allowed_during_pw_change and path.startswith("/api/"):
+            return jsonify({
+                "success": False,
+                "code": "PASSWORD_CHANGE_REQUIRED",
+                "error": "จำเป็นต้องเปลี่ยนรหัสผ่านก่อนเข้าใช้งานระบบ (90-Day Local Password Policy)",
+            }), 403
+
+    return None
+
+
 # NEW: Global dictionary for rate limiting (ป้องกัน Error: login_attempts is not defined)
 login_attempts = {}
 
@@ -417,29 +561,102 @@ def health_check():
 
 
 @app.route("/login", methods=["GET", "POST"])
-@limiter.limit("15 per minute")
 def login():
     if request.args.get("logout"):
         logout_user()
         session.clear()
-    elif current_user.is_authenticated:
+    elif current_user.is_authenticated and request.method == "GET":
         return redirect(url_for("app_shell"))
 
     if request.method == "POST":
         data = request.get_json(silent=True) or request.form or {}
-        # Honeypot
-        if data.get("website"):
-            return jsonify({"success": False, "error": "Spam detected"}), 400
+        client_ip = extract_client_ip(request)
+        user_agent = request.headers.get("User-Agent", "-")
+
+        # --- Layer 1: Sliding-Window IP Rate Limiter (10 req / 60s + Corporate Whitelist) ---
+        allowed, retry_after = spoke_rate_limiter.is_allowed(client_ip)
+        if not allowed:
+            TransactionLog.log(
+                category="security",
+                action="IP_RATE_LIMITED",
+                status="warning",
+                ip_address=client_ip,
+                message=f"บล็อกการเข้าสู่ระบบชั่วคราว: IP '{client_ip}' ส่งคำขอถี่เกินกำหนด (รอ {retry_after} วินาที)",
+                details={"ip": client_ip, "retry_after": retry_after, "endpoint": "/login"},
+                triggered_by="system:bot_defense",
+            )
+            msg = f"คำขอเข้าสู่ระบบถี่เกินกำหนด กรุณารอ {retry_after} วินาที แล้วลองใหม่อีกครั้ง"
+            resp = make_response(jsonify({"success": False, "error": msg, "detail": msg}), 429)
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp
+
+        # --- Layer 2: Decoy Honeypot Trap (Silent 401 Rejection) ---
+        if data.get("corporate_fax") or data.get("security_honey") or data.get("website"):
+            TransactionLog.log(
+                category="security",
+                action="BOT_HONEYPOT_DETECTED",
+                status="warning",
+                ip_address=client_ip,
+                message=f"ตรวจพบบอทกรอกฟิลด์ Honeypot จาก IP '{client_ip}'",
+                details={
+                    "ip": client_ip,
+                    "corporate_fax": bool(data.get("corporate_fax")),
+                    "security_honey": bool(data.get("security_honey")),
+                    "website": bool(data.get("website")),
+                },
+                triggered_by="system:bot_defense",
+            )
+            return jsonify({"success": False, "error": "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"}), 401
+
+        # --- Layer 3: Submission Velocity & Timing Guard (< 400ms rejection) ---
+        now_ms = int(time.time() * 1000)
+        srv_render_ts = session.get("login_render_ts")
+        client_render_ts = data.get("form_render_ts")
+        timing_violation = False
+        timing_delta_ms = None
+
+        if srv_render_ts is not None:
+            try:
+                timing_delta_ms = now_ms - int(srv_render_ts)
+                if timing_delta_ms < 400:
+                    timing_violation = True
+            except (TypeError, ValueError):
+                pass
+        elif client_render_ts is not None:
+            try:
+                timing_delta_ms = now_ms - int(client_render_ts)
+                if timing_delta_ms < 400:
+                    timing_violation = True
+            except (TypeError, ValueError):
+                timing_violation = True
+
+        if not timing_violation and client_render_ts is not None:
+            try:
+                client_delta = now_ms - int(client_render_ts)
+                if client_delta < -10000:
+                    timing_violation = True
+                    timing_delta_ms = client_delta
+            except (TypeError, ValueError):
+                timing_violation = True
+
+        if timing_violation:
+            TransactionLog.log(
+                category="security",
+                action="BOT_TIMING_VIOLATION",
+                status="warning",
+                ip_address=client_ip,
+                message=f"ตรวจพบความเร็วการส่งฟอร์มเข้าสู่ระบบผิดปกติ ({timing_delta_ms} ms) จาก IP '{client_ip}'",
+                details={"ip": client_ip, "delta_ms": timing_delta_ms},
+                triggered_by="system:bot_defense",
+            )
+            return jsonify({
+                "success": False,
+                "error": "ตรวจพบความเร็วการส่งข้อมูลผิดปกติ กรุณาลองใหม่อีกครั้ง",
+                "detail": "ตรวจพบความเร็วการส่งข้อมูลผิดปกติ",
+            }), 400
 
         username = data.get("username", "").strip()
         password = data.get("password", "")
-
-        client_ip = (
-            request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            or request.remote_addr
-            or "127.0.0.1"
-        )
-        user_agent = request.headers.get("User-Agent", "-")
 
         user = User.query.filter(func.lower(User.username) == username.lower()).first()
 
@@ -480,16 +697,31 @@ def login():
                     category="ciam_sso",
                     action="account_deactivated",
                     status="warning",
+                    ip_address=client_ip,
                     message=f"ปฏิเสธการเข้าสู่ระบบ: บัญชี '{username}' ถูกระงับสิทธิ์",
                     details={"username": username, "ip": client_ip, "reason": "status is inactive"},
                     triggered_by=f"user:{username}",
                 )
                 return jsonify({"success": False, "error": "Account disabled"}), 403
 
+            now_ts = int(time.time())
             login_user(user, remember=True)
             session["auth_provider"] = "local"
             session["is_sso"] = False
+            session["login_at"] = now_ts
+            session["last_activity_at"] = now_ts
+            session.pop("login_render_ts", None)
             user.lastLogin = now_bangkok()
+
+            # Spec G: 90-Day Local Password Rotation check (Local accounts only; AD exempt)
+            pw_expired = False
+            days_left = 999
+            must_change = False
+            if not getattr(user, "use_ad_auth", True) and auth_source == "LOCAL_PASSWORD":
+                pw_expired, days_left = is_local_password_expired(user)
+                if pw_expired and not getattr(user, "must_change_password", False):
+                    user.must_change_password = True
+                must_change = bool(getattr(user, "must_change_password", False))
 
             try:
                 db.session.add(
@@ -512,17 +744,24 @@ def login():
                 category=log_category,
                 action=log_action,
                 status="success",
+                ip_address=client_ip,
                 message=f"เข้าสู่ระบบสำเร็จผ่าน {auth_source}: ผู้ใช้ '{user.username}'",
                 details={
                     "username": user.username,
                     "auth_source": auth_source,
                     "ip": client_ip,
                     "use_ad_auth": getattr(user, "use_ad_auth", True),
+                    "must_change_password": must_change,
                 },
                 triggered_by=f"user:{user.username}",
             )
 
-            return jsonify({"success": True})
+            return jsonify({
+                "success": True,
+                "must_change_password": must_change,
+                "password_expired": pw_expired,
+                "password_days_left": days_left,
+            })
 
         # Login failed
         try:
@@ -544,6 +783,7 @@ def login():
             category="security",
             action="login_failed",
             status="failed",
+            ip_address=client_ip,
             message=f"พยายามเข้าสู่ระบบไม่สำเร็จ: ผู้ใช้ '{username}'",
             details={
                 "username": username,
@@ -556,6 +796,7 @@ def login():
         err_msg = "ไม่พบบัญชีผู้ใช้นี้ในระบบตรง สำหรับพนักงานองค์กร กรุณาเข้าสู่ระบบด้วยปุ่ม 'Window Asia SSO' ด้านบน" if not user else "รหัสผ่านไม่ถูกต้อง กรุณาตรวจสอบหรือเข้าสู่ระบบด้วยปุ่ม 'Window Asia SSO' ด้านบน"
         return jsonify({"success": False, "error": err_msg}), 401
 
+    session["login_render_ts"] = int(time.time() * 1000)
     cfg = get_ciam_config()
     return render_template(
         "login.html",
@@ -568,11 +809,7 @@ def login():
 
 @app.route("/logout")
 def logout():
-    client_ip = (
-        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        or request.remote_addr
-        or "127.0.0.1"
-    )
+    client_ip = extract_client_ip(request)
     is_sso = session.get("auth_provider") == "ciam_sso" or session.get("is_sso", False)
     cfg = get_ciam_config()
     portal_url = f"{cfg.get('ciam_base_url', 'https://ciam.windowasia.com').rstrip('/')}/portal"
@@ -583,6 +820,7 @@ def logout():
             category="ciam_sso",
             action="logout",
             status="info",
+            ip_address=client_ip,
             message=f"ออกจากระบบ: ผู้ใช้ '{username}' ({'SSO' if is_sso else 'Local'})",
             details={"username": username, "auth_provider": "ciam_sso" if is_sso else "local", "ip": client_ip},
             triggered_by=f"user:{username}",
@@ -595,24 +833,7 @@ def logout():
     # Spec 5.3 & 10.6: Seamless return to Central IAM App Portal if logged in via SSO
     target_url = portal_url if is_sso else url_for("login", logout="1")
     response = make_response(redirect(target_url))
-
-    # Explicitly clear remember_token and session cookies across path and domains
-    remember_cookie_name = app.config.get("REMEMBER_COOKIE_NAME", "remember_token")
-    session_cookie_name = app.config.get("SESSION_COOKIE_NAME", "session")
-
-    response.delete_cookie(remember_cookie_name, path="/")
-    response.delete_cookie(session_cookie_name, path="/")
-    if app.config.get("REMEMBER_COOKIE_DOMAIN"):
-        response.delete_cookie(remember_cookie_name, domain=app.config.get("REMEMBER_COOKIE_DOMAIN"), path="/")
-    if app.config.get("SESSION_COOKIE_DOMAIN"):
-        response.delete_cookie(session_cookie_name, domain=app.config.get("SESSION_COOKIE_DOMAIN"), path="/")
-
-    # Prevent browser caching of authenticated state
-    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Expires"] = "0"
-
-    return response
+    return _clear_auth_cookies(response)
 
 
 @app.route("/")
@@ -628,54 +849,97 @@ def app_shell():
 @app.route("/api/current_user")
 @login_required
 def get_current_user():
-    return jsonify(current_user.to_dict())
+    cfg = get_ciam_config()
+    data = current_user.to_dict()
+    is_local = not getattr(current_user, "use_ad_auth", True)
+    is_sso_session = bool(session.get("is_sso", False)) or session.get("auth_provider") == "ciam_sso"
+
+    pw_expired = False
+    days_left = 999
+    must_change = False
+    if is_local and not is_sso_session:
+        pw_expired, days_left = is_local_password_expired(current_user)
+        if pw_expired and not getattr(current_user, "must_change_password", False):
+            current_user.must_change_password = True
+            db.session.commit()
+        must_change = bool(getattr(current_user, "must_change_password", False))
+
+    data["mustChangePassword"] = must_change
+    data["must_change_password"] = must_change
+    data["passwordExpired"] = pw_expired
+    data["passwordDaysLeft"] = days_left
+    data["isSsoSession"] = is_sso_session
+    data["sessionPolicy"] = {
+        "idleTimeoutMinutes": cfg.get("ciam_idle_timeout_minutes", 60),
+        "idleWarningSeconds": cfg.get("ciam_idle_warning_seconds", 60),
+        "sessionTtlMinutes": cfg.get("ciam_session_ttl_minutes", 480),
+    }
+    return jsonify(data)
+
+
+@app.route("/api/auth/keep-alive", methods=["POST"])
+@login_required
+def auth_keep_alive():
+    """Spec H (14.3): Extend sliding session timer when user clicks [ขยายเวลาใช้งาน] or interacts."""
+    cfg = get_ciam_config()
+    session["last_activity_at"] = int(time.time())
+    return jsonify({
+        "success": True,
+        "idle_timeout_minutes": cfg.get("ciam_idle_timeout_minutes", 60),
+        "idle_warning_seconds": cfg.get("ciam_idle_warning_seconds", 60),
+        "session_ttl_minutes": cfg.get("ciam_session_ttl_minutes", 480),
+    }), 200
 
 
 @app.route("/api/change_password", methods=["POST"])
+@app.route("/api/auth/local/change-password", methods=["POST"])
 @login_required
 def change_password():
     """
-    Allow logged-in users to change their own password.
-    Requires current password for verification.
+    Allow logged-in users to change their own password (Spec G 13.4).
+    Supports both legacy fields (currentPassword, newPassword) and Spec G fields (old_password, new_password).
     """
-    data = request.json
-    current_pw = data.get("currentPassword")
-    new_pw = data.get("newPassword")
+    data = request.json or {}
+    current_pw = data.get("currentPassword") or data.get("old_password") or ""
+    new_pw = data.get("newPassword") or data.get("new_password") or ""
+    client_ip = extract_client_ip(request)
 
     if not current_pw or not new_pw:
         return jsonify({"success": False, "error": "กรุณากรอกข้อมูลให้ครบถ้วน"}), 400
 
     # 1. Verify current password
-    if not bcrypt.check_password_hash(current_user.password, current_pw):
+    if not current_user.password or not bcrypt.check_password_hash(current_user.password, current_pw):
         return jsonify({"success": False, "error": "รหัสผ่านปัจจุบันไม่ถูกต้อง"}), 401
 
-    # 2. Validate new password complexity
-    # We use the same regex as in User Management for consistency
-    # Note: The regex requires 8-10 chars (per existing code), uppercase, lowercase, number, and special char.
-    pw_pattern = (
-        r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,10}$"
-    )
-    if not re.match(pw_pattern, new_pw):
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "error": "รหัสผ่านต้องยาว 8-10 ตัวอักษร, มีตัวใหญ่, ตัวเล็ก, ตัวเลข และอักขระพิเศษ (@$!%*?&)",
-                }
-            ),
-            400,
-        )
+    if new_pw == current_pw:
+        return jsonify({"success": False, "error": "รหัสผ่านใหม่ต้องไม่ซ้ำกับรหัสผ่านเดิม"}), 400
 
-    # 3. Update password
+    # 2. Validate new password complexity (Spec G: 8-16 chars, upper, lower, digit, special, no username)
+    complexity_err = validate_password_complexity(new_pw, username=current_user.username)
+    if complexity_err:
+        return jsonify({"success": False, "error": complexity_err}), 400
+
+    # 3. Update password & reset 90-day timer
     try:
-        hashed_password = bcrypt.generate_password_hash(new_pw).decode("utf-8")
+        hashed_password = bcrypt.generate_password_hash(new_pw.strip()).decode("utf-8")
         current_user.password = hashed_password
+        current_user.password_changed_at = now_bangkok()
+        current_user.must_change_password = False
         db.session.commit()
 
+        TransactionLog.log(
+            category="security",
+            action="change_password",
+            status="success",
+            ip_address=client_ip,
+            message=f"เปลี่ยนรหัสผ่านบัญชีท้องถิ่นสำเร็จ: ผู้ใช้ '{current_user.username}' (มีอายุ 90 วัน)",
+            details={"username": current_user.username, "ip": client_ip, "expiry_days": 90},
+            triggered_by=f"user:{current_user.username}",
+        )
         app.logger.info(
             f"User {current_user.username} changed their password successfully."
         )
-        return jsonify({"success": True, "message": "เปลี่ยนรหัสผ่านสำเร็จ"})
+        return jsonify({"success": True, "status": "SUCCESS", "message": "เปลี่ยนรหัสผ่านเรียบร้อยแล้ว (มีอายุ 90 วัน)"})
     except Exception as e:
         db.session.rollback()
         app.logger.error(f"Error changing password for {current_user.username}: {e}")
@@ -3533,31 +3797,24 @@ def manage_users():
         if User.query.filter_by(username=data["username"]).first():
             return jsonify({"error": "Username already exists"}), 400
 
-        # Password Validation
-        password = data["password"]
-        if not re.match(
-            r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,10}$",
-            password,
-        ):
-            return (
-                jsonify(
-                    {
-                        "error": "Password must be 8-10 chars, contain uppercase, lowercase, number, and special char."
-                    }
-                ),
-                400,
-            )
+        # Password Validation (Spec G: 8-16 chars, upper, lower, digit, special, no username)
+        password = data.get("password", "")
+        pw_err = validate_password_complexity(password, username=data.get("username"))
+        if pw_err:
+            return jsonify({"error": pw_err}), 400
 
-        hashed_password = bcrypt.generate_password_hash(password).decode("utf-8")
+        hashed_password = bcrypt.generate_password_hash(password.strip()).decode("utf-8")
         use_ad_auth = data.get("use_ad_auth")
         if use_ad_auth is None:
             use_ad_auth = data.get("useAdAuth", True)
+        must_change_pw = bool(data.get("must_change_password", False)) if not bool(use_ad_auth) else False
 
         sap_account = data.get("sap_account") or data.get("sapAccount") or None
         sap_password_raw = data.get("sap_password") or data.get("sapPassword") or None
         sap_password_enc = encrypt_string(sap_password_raw.strip()) if sap_password_raw and sap_password_raw.strip() else None
         can_use_sap = bool(data.get("can_use_sap_api") if "can_use_sap_api" in data else data.get("canUseSapApi", False))
 
+        now_dt = now_bangkok()
         new_user = User(
             username=data["username"],
             fullName=data["fullName"],
@@ -3567,12 +3824,15 @@ def manage_users():
             role=data.get("role", "Sale"),
             status="active",
             use_ad_auth=bool(use_ad_auth),
+            password_changed_at=now_dt,
+            must_change_password=must_change_pw,
+            status_updated_at=now_dt,
             sap_account=sap_account.strip() if sap_account else None,
             sap_password=sap_password_enc,
             can_use_sap_api=can_use_sap,
             target_amount=data.get("targetAmount", 0),
             phoneNumber=data.get("phoneNumber", ""),
-            createdAt=now_bangkok(),
+            createdAt=now_dt,
         )
         db.session.add(new_user)
         db.session.commit()
@@ -3612,26 +3872,27 @@ def manage_user(id):
             if val_pwd and not val_pwd.startswith("****") and val_pwd.strip():
                 user.sap_password = encrypt_string(val_pwd.strip())
         user.role = data.get("role", user.role)
-        user.status = data.get("status", user.status)
+        new_status = data.get("status", user.status)
+        if new_status != user.status:
+            user.status = new_status
+            user.status_updated_at = now_bangkok()
         user.target_amount = data.get("targetAmount", user.target_amount)
         user.phoneNumber = data.get("phoneNumber", user.phoneNumber)
 
-        # Add password change logic if needed
+        # Add password change logic if needed (Spec G)
         if "password" in data and data["password"]:
             password = data["password"]
-            if not re.match(
-                r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,10}$",
-                password,
-            ):
-                return (
-                    jsonify(
-                        {
-                            "error": "Password must be 8-10 chars, contain uppercase, lowercase, number, and special char."
-                        }
-                    ),
-                    400,
-                )
-            user.password = bcrypt.generate_password_hash(password).decode("utf-8")
+            pw_err = validate_password_complexity(password, username=user.username)
+            if pw_err:
+                return jsonify({"error": pw_err}), 400
+            user.password = bcrypt.generate_password_hash(password.strip()).decode("utf-8")
+            user.password_changed_at = now_bangkok()
+            if "must_change_password" in data:
+                user.must_change_password = bool(data["must_change_password"])
+            else:
+                user.must_change_password = False
+        elif "must_change_password" in data:
+            user.must_change_password = bool(data["must_change_password"])
 
         db.session.commit()
         return jsonify(user.to_dict())
@@ -3928,7 +4189,7 @@ with app.app_context():
             if "is_gift" not in existing_po_item_cols:
                 conn.execute(text('ALTER TABLE po_items ADD COLUMN is_gift BOOLEAN DEFAULT FALSE;'))
 
-            # 2. Check users columns (use_ad_auth, email, telegram_chat_id)
+            # 2. Check users columns (use_ad_auth, email, telegram_chat_id, password_changed_at, must_change_password, status_updated_at)
             res_user = conn.execute(
                 text("SELECT column_name FROM information_schema.columns WHERE table_name='users';")
             )
@@ -3939,6 +4200,24 @@ with app.app_context():
                 conn.execute(text('ALTER TABLE users ADD COLUMN email VARCHAR(150);'))
             if "telegram_chat_id" not in existing_user_cols:
                 conn.execute(text('ALTER TABLE users ADD COLUMN telegram_chat_id VARCHAR(100);'))
+            if "password_changed_at" not in existing_user_cols:
+                conn.execute(text('ALTER TABLE users ADD COLUMN password_changed_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP;'))
+            if "must_change_password" not in existing_user_cols:
+                conn.execute(text('ALTER TABLE users ADD COLUMN must_change_password BOOLEAN DEFAULT FALSE;'))
+            if "status_updated_at" not in existing_user_cols:
+                conn.execute(text('ALTER TABLE users ADD COLUMN status_updated_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP;'))
+
+            # 2b. Check transaction_logs.ip_address (Spec v2.15.0 Mandatory NOT NULL + Index)
+            res_tlog = conn.execute(
+                text("SELECT column_name FROM information_schema.columns WHERE table_name='transaction_logs';")
+            )
+            existing_tlog_cols = [row[0].lower() for row in res_tlog]
+            if "ip_address" not in existing_tlog_cols:
+                conn.execute(text("ALTER TABLE transaction_logs ADD COLUMN ip_address VARCHAR(50);"))
+                conn.execute(text("UPDATE transaction_logs SET ip_address = '127.0.0.1 (SYSTEM)' WHERE ip_address IS NULL OR TRIM(ip_address) = '';"))
+                conn.execute(text("ALTER TABLE transaction_logs ALTER COLUMN ip_address SET DEFAULT '127.0.0.1 (SYSTEM)';"))
+                conn.execute(text("ALTER TABLE transaction_logs ALTER COLUMN ip_address SET NOT NULL;"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_trans_logs_ip ON transaction_logs(ip_address);"))
 
             # 3. Check products columns (discountPercent)
             res_prod = conn.execute(
@@ -3953,6 +4232,8 @@ with app.app_context():
 
             conn.commit()
             print("DEBUG: Schema is up to date.")
+
+        init_default_ciam_settings()
 
         # Seed sample promotions if table is empty
         try:
@@ -4103,11 +4384,8 @@ def bulk_delete_customers():
 # =================================================================================
 
 def get_client_ip():
-    """Extract client IP address, safely handling X-Forwarded-For reverse proxy header."""
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.remote_addr or "127.0.0.1"
+    """Extract CIAM M2M origin IP safely (X-CIAM-Origin-IP -> X-Origin-IP -> X-Forwarded-For)."""
+    return extract_ciam_origin_ip(request)
 
 
 def verify_ciam_access():
@@ -4115,7 +4393,7 @@ def verify_ciam_access():
     Validates Machine-to-Machine (M2M) API Key and IP Whitelisting according to Corporate CIAM Spec.
     Returns: (is_valid: bool, status_code: int, error_detail: str, client_ip: str)
     """
-    client_ip = get_client_ip()
+    client_ip = extract_ciam_origin_ip(request)
     try:
         setting = CiamSetting.query.first()
     except Exception as e:
@@ -4147,10 +4425,11 @@ def verify_ciam_access():
 
 
 @app.route("/api/v1/directory/accounts", methods=["GET"])
+@app.route("/api/directory/accounts", methods=["GET"])
 def ciam_list_accounts():
     """
     Endpoint 1: ดึงรายชื่อบัญชีผู้ใช้ทั้งหมด (Account Inventory / Reconciliation)
-    Spec: GET /api/v1/directory/accounts
+    Spec: GET /api/v1/directory/accounts (with fallback /api/directory/accounts)
     """
     is_valid, code, err, client_ip = verify_ciam_access()
     if not is_valid:
@@ -4203,6 +4482,7 @@ def ciam_list_accounts():
             inactive_count += 1
 
         created_local = ensure_bangkok(u.createdAt)
+        updated_local = ensure_bangkok(getattr(u, "status_updated_at", None) or u.createdAt)
         last_login_local = ensure_bangkok(u.lastLogin)
         accounts_list.append(
             {
@@ -4226,8 +4506,8 @@ def ciam_list_accounts():
                     else None
                 ),
                 "updated_at": (
-                    created_local.strftime("%Y-%m-%dT%H:%M:%SZ")
-                    if created_local
+                    updated_local.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if updated_local
                     else None
                 ),
             }
@@ -4246,10 +4526,11 @@ def ciam_list_accounts():
     except Exception:
         pass
 
-    return (
+    resp = make_response(
         jsonify(
             {
                 "application_name": "PO-Online (QT-Online)",
+                "framework_version": CIAM_FRAMEWORK_VERSION,
                 "total_accounts": len(accounts_list),
                 "active_accounts": active_count,
                 "inactive_accounts": inactive_count,
@@ -4258,9 +4539,12 @@ def ciam_list_accounts():
         ),
         200,
     )
+    resp.headers["X-CIAM-Framework-Version"] = CIAM_FRAMEWORK_VERSION
+    return resp
 
 
 @app.route("/api/v1/directory/accounts/<string:username>/status", methods=["PATCH"])
+@app.route("/api/directory/accounts/<string:username>/status", methods=["PATCH"])
 def ciam_update_account_status(username):
     """
     Endpoint 2: สั่งเปิดหรือระงับการใช้งานบัญชี (Status Provisioning / Instant Offboarding)
@@ -4310,9 +4594,51 @@ def ciam_update_account_status(username):
             pass
         return jsonify({"detail": f"User account '{username}' does not exist."}), 404
 
+    # Protected Account Guard (Spec D.3.2): Cannot disable emergency/last admin
+    if not new_is_active:
+        uname_low = user.username.strip().lower()
+        is_protected = uname_low in PROTECTED_ADMIN_ACCOUNTS
+        if not is_protected and user.role == "Administrator":
+            other_active_admins = User.query.filter(
+                User.id != user.id,
+                User.role == "Administrator",
+                func.lower(User.status) == "active",
+            ).count()
+            if other_active_admins == 0:
+                is_protected = True
+
+        if is_protected:
+            err_msg = f"Protected account: Cannot disable emergency or last Administrator '{user.username}'."
+            try:
+                db.session.add(
+                    CiamAuditLog(
+                        client_ip=client_ip,
+                        action="update_account_status",
+                        target_username=user.username,
+                        status_code=403,
+                        reason=reason,
+                        updated_by=updated_by,
+                        message=err_msg,
+                    )
+                )
+                db.session.commit()
+            except Exception:
+                pass
+            TransactionLog.log(
+                category="ciam_sso",
+                action="protected_account_guard",
+                status="warning",
+                ip_address=client_ip,
+                message=f"ปฏิเสธคำสั่งระงับสิทธิ์บัญชีผู้ดูแลระบบฉุกเฉิน: '{user.username}'",
+                details={"username": user.username, "updated_by": updated_by, "reason": reason, "ip": client_ip},
+                triggered_by=f"system:ciam ({updated_by})",
+            )
+            return jsonify({"detail": err_msg}), 403
+
     prev_status = getattr(user, "status", "active")
     new_status = "active" if new_is_active else "inactive"
     user.status = new_status
+    user.status_updated_at = now_bangkok()
 
     try:
         db.session.commit()
@@ -4330,6 +4656,23 @@ def ciam_update_account_status(username):
         )
         db.session.add(audit)
         db.session.commit()
+
+        TransactionLog.log(
+            category="ciam_sso",
+            action="account_reactivated" if new_is_active else "account_deactivated",
+            status="info" if new_is_active else "warning",
+            ip_address=client_ip,
+            message=f"{'คืนสิทธิ์' if new_is_active else 'ระงับสิทธิ์'}บัญชี '{user.username}' ผ่าน CIAM API โดย '{updated_by}'",
+            details={
+                "username": user.username,
+                "previous_status": prev_status,
+                "new_status": new_status,
+                "reason": reason,
+                "updated_by": updated_by,
+                "ip": client_ip,
+            },
+            triggered_by=f"system:ciam ({updated_by})",
+        )
 
         status_text = "ACTIVE" if new_is_active else "INACTIVE"
         return (
@@ -4349,10 +4692,11 @@ def ciam_update_account_status(username):
 
 
 @app.route("/api/v1/directory/accounts", methods=["POST"])
+@app.route("/api/directory/accounts", methods=["POST"])
 def ciam_create_account():
     """
-    Endpoint 3: สร้างบัญชีผู้ใช้งานใหม่ (Account Provisioning)
-    Spec: POST /api/v1/directory/accounts
+    Endpoint 3: สร้างบัญชีผู้ใช้งานใหม่ (Account Provisioning - Real DB Persistence)
+    Spec: POST /api/v1/directory/accounts (with fallback /api/directory/accounts)
     """
     is_valid, code, err, client_ip = verify_ciam_access()
     if not is_valid:
@@ -4371,11 +4715,11 @@ def ciam_create_account():
         return jsonify({"detail": err}), code
 
     data = request.json or {}
-    username = data.get("username", "").strip()
-    full_name = data.get("full_name", "").strip()
-    email = data.get("email", "").strip()
-    department = data.get("department", "").strip()
-    group_name = data.get("group_name", "").strip()
+    username = (data.get("username") or "").strip()
+    full_name = (data.get("full_name") or username).strip()
+    email = (data.get("email") or "").strip()
+    department = (data.get("department") or "").strip()
+    group_name = (data.get("group_name") or data.get("role") or "").strip()
     created_by = data.get("created_by", "Central-IAM-Service")
 
     if not username or not full_name:
@@ -4388,26 +4732,34 @@ def ciam_create_account():
     if existing_user:
         return jsonify({"detail": f"User account '{username}' already exists."}), 409
 
-    role = "Sale"
-    if group_name in ["Administrator", "Sale Admin", "Sale"]:
-        role = group_name
-    elif department in ["Administrator", "Sale Admin", "Sale"]:
-        role = department
+    cfg = get_ciam_config()
+    default_role = normalize_spoke_role(cfg.get("ciam_auto_provision_group"), fallback="Sale")
+    role = normalize_spoke_role(group_name or department, fallback=default_role)
 
-    # Generate random initial password
-    random_temp_pass = secrets.token_urlsafe(12)
-    hashed_pw = bcrypt.generate_password_hash(random_temp_pass).decode("utf-8")
+    use_ad_auth = bool(data.get("use_ad_auth", True))
+    incoming_pw = data.get("password")
+    if not use_ad_auth and incoming_pw:
+        hashed_pw = bcrypt.generate_password_hash(str(incoming_pw).strip()).decode("utf-8")
+        must_change_pw = bool(data.get("must_change_password", True))
+    else:
+        random_temp_pass = secrets.token_urlsafe(18)
+        hashed_pw = bcrypt.generate_password_hash(random_temp_pass).decode("utf-8")
+        must_change_pw = False
 
+    now_dt = now_bangkok()
     new_user = User(
         username=username,
         fullName=full_name,
         email=email or None,
-        telegram_chat_id=data.get("telegram_chat_id", "").strip() or None,
-        use_ad_auth=bool(data.get("use_ad_auth", True)),
+        telegram_chat_id=(data.get("telegram_chat_id") or "").strip() or None,
+        use_ad_auth=use_ad_auth,
         password=hashed_pw,
+        password_changed_at=now_dt,
+        must_change_password=must_change_pw,
+        status_updated_at=now_dt,
         role=role,
         status="active",
-        createdAt=now_bangkok(),
+        createdAt=now_dt,
     )
 
     try:
@@ -4422,12 +4774,30 @@ def ciam_create_account():
             reason="Account created via CIAM provisioning",
             updated_by=created_by,
             status_code=201,
-            message=f"User {new_user.username} created with role {role}",
+            message=f"User {new_user.username} created with role {role} (use_ad_auth={use_ad_auth})",
         )
         db.session.add(audit)
         db.session.commit()
 
-        return (
+        TransactionLog.log(
+            category="ciam_sso",
+            action="auto_provision_user",
+            status="info",
+            ip_address=client_ip,
+            message=f"สร้างบัญชีผู้ใช้ใหม่จาก Central IAM: '{new_user.username}' (Role: {role}, AD: {use_ad_auth})",
+            details={
+                "username": new_user.username,
+                "email": email or None,
+                "group_assigned": role,
+                "use_ad_auth": use_ad_auth,
+                "must_change_password": must_change_pw,
+                "created_by": created_by,
+                "ip": client_ip,
+            },
+            triggered_by=f"system:ciam ({created_by})",
+        )
+
+        resp = make_response(
             jsonify(
                 {
                     "success": True,
@@ -4435,12 +4805,16 @@ def ciam_create_account():
                     "username": new_user.username,
                     "message": f"Account '{new_user.username}' created successfully.",
                     "group_name": new_user.role,
+                    "use_ad_auth": new_user.use_ad_auth,
                     "is_active": True,
-                    "created_at": now_bangkok().isoformat(),
+                    "framework_version": CIAM_FRAMEWORK_VERSION,
+                    "created_at": now_dt.isoformat(),
                 }
             ),
             201,
         )
+        resp.headers["X-CIAM-Framework-Version"] = CIAM_FRAMEWORK_VERSION
+        return resp
     except Exception as e:
         db.session.rollback()
         return jsonify({"detail": f"Internal server error: {str(e)}"}), 500
@@ -4524,14 +4898,22 @@ def ciam_sso_config():
     Spec B.1: Public endpoint providing current SSO availability & parameters
     """
     cfg = get_ciam_config()
-    return jsonify({
-        "sso_enabled": cfg["ciam_sso_enabled"],
-        "break_glass_active": cfg["ciam_break_glass_active"],
-        "ciam_base_url": cfg["ciam_base_url"],
-        "client_id": cfg["ciam_client_id"],
-        "login_button_label": "เข้าสู่ระบบด้วย Window Asia SSO",
-        "fallback_ad_available": bool(cfg.get("ciam_ad_gateway_url")),
-    }), 200
+    resp = make_response(
+        jsonify({
+            "sso_enabled": cfg["ciam_sso_enabled"],
+            "break_glass_active": cfg["ciam_break_glass_active"],
+            "ciam_base_url": cfg["ciam_base_url"],
+            "client_id": cfg["ciam_client_id"],
+            "framework_version": CIAM_FRAMEWORK_VERSION,
+            "idle_timeout_minutes": cfg["ciam_idle_timeout_minutes"],
+            "idle_warning_seconds": cfg["ciam_idle_warning_seconds"],
+            "login_button_label": "เข้าสู่ระบบด้วย Window Asia SSO",
+            "fallback_ad_available": bool(cfg.get("ciam_ad_gateway_url")),
+        }),
+        200,
+    )
+    resp.headers["X-CIAM-Framework-Version"] = CIAM_FRAMEWORK_VERSION
+    return resp
 
 
 @app.route("/api/auth/sso/authorize-url", methods=["POST"])
@@ -4578,8 +4960,34 @@ def ciam_sso_callback_api():
     """
     Spec B.3: Exchange Authorization Code, verify RS256 token, resolve/auto-provision user, issue session
     """
+    client_ip = extract_client_ip(request)
+    allowed, retry_after = spoke_rate_limiter.is_allowed(client_ip)
+    if not allowed:
+        TransactionLog.log(
+            category="security",
+            action="IP_RATE_LIMITED",
+            status="warning",
+            ip_address=client_ip,
+            message=f"บล็อก SSO Callback ชั่วคราว: IP '{client_ip}' ส่งคำขอถี่เกินกำหนด (รอ {retry_after} วินาที)",
+            details={"ip": client_ip, "retry_after": retry_after, "endpoint": "/api/auth/sso/callback"},
+            triggered_by="system:bot_defense",
+        )
+        msg = f"คำขอเข้าสู่ระบบถี่เกินกำหนด กรุณารอ {retry_after} วินาที แล้วลองใหม่อีกครั้ง"
+        resp = make_response(jsonify({"error": msg, "detail": msg}), 429)
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
     cfg = get_ciam_config()
     if not cfg["ciam_sso_enabled"] or cfg["ciam_break_glass_active"]:
+        TransactionLog.log(
+            category="ciam_sso",
+            action="login_failed",
+            status="failed",
+            ip_address=client_ip,
+            message="การยืนยันตัวตน SSO ล้มเหลว: SSO ถูกปิดใช้งานหรืออยู่ในโหมด Break-Glass",
+            details={"ip": client_ip, "error": "SSO disabled or break-glass active"},
+            triggered_by="system:ciam",
+        )
         return jsonify({"error": "Single Sign-On is disabled or in break-glass mode."}), 503
 
     data = request.json or {}
@@ -4588,9 +4996,8 @@ def ciam_sso_callback_api():
         return jsonify({"error": "Missing authorization code"}), 400
 
     code_verifier = data.get("code_verifier") or session.get("sso_verifier")
-    default_redirect = f"{request.host_url.rstrip('/')}/auth/callback"
+    default_redirect = get_canonical_redirect_uri()
     redirect_uri = data.get("redirect_uri") or session.get("sso_redirect_uri") or default_redirect
-    client_ip = request.headers.get("X-Forwarded-For", request.remote_addr)
 
     try:
         # 1. Exchange code for tokens
@@ -4601,7 +5008,8 @@ def ciam_sso_callback_api():
 
         # 2. Verify token
         claims = verify_rs256_jwt(id_token, cfg["ciam_base_url"], cfg["ciam_client_id"])
-        
+        ciam_origin_ip = claims.get("ciam_origin_ip") or "157.173.219.153"
+
         # 3. User Identity Resolution
         username = (claims.get("preferred_username") or claims.get("username") or claims.get("sub") or "").strip()
         if not username and claims.get("email"):
@@ -4614,21 +5022,26 @@ def ciam_sso_callback_api():
         is_new_user = False
 
         if not user:
-            # Auto-Provision User (JIT)
-            auto_role = cfg["ciam_auto_provision_group"]
+            # Auto-Provision User (JIT - Least Privilege)
+            auto_role = normalize_spoke_role(cfg["ciam_auto_provision_group"], fallback="Sale")
             full_name = claims.get("name") or claims.get("full_name") or username.title()
             random_pw = secrets.token_urlsafe(16)
             hashed_pw = bcrypt.generate_password_hash(random_pw).decode("utf-8")
+            now_dt = now_bangkok()
 
             user = User(
                 username=username,
                 fullName=full_name,
+                email=claims.get("email") or None,
                 password=hashed_pw,
                 role=auto_role,
                 status="active",
                 use_ad_auth=True,
-                createdAt=now_bangkok(),
-                lastLogin=now_bangkok(),
+                password_changed_at=now_dt,
+                must_change_password=False,
+                status_updated_at=now_dt,
+                createdAt=now_dt,
+                lastLogin=now_dt,
             )
             db.session.add(user)
             db.session.commit()
@@ -4638,19 +5051,27 @@ def ciam_sso_callback_api():
                 category="ciam_sso",
                 action="auto_provision_user",
                 status="info",
+                ip_address=ciam_origin_ip,
                 message=f"สร้างบัญชีผู้ใช้ใหม่อัตโนมัติจาก Central IAM: '{username}' (Role: {auto_role})",
-                details={"username": username, "role": auto_role, "ip": client_ip, "claims": claims},
+                details={
+                    "username": username,
+                    "role": auto_role,
+                    "ip": ciam_origin_ip,
+                    "browser_ip": client_ip,
+                    "claims": claims,
+                },
                 triggered_by="system:ciam",
             )
         else:
-            # Check if account is active
+            # Check if account is active (Spec v2.9.0 B.3 Inactive Guard - never auto-reactivate)
             if getattr(user, "status", "active") == "inactive":
                 TransactionLog.log(
                     category="ciam_sso",
                     action="account_deactivated",
                     status="warning",
+                    ip_address=client_ip,
                     message=f"ปฏิเสธการเข้าสู่ระบบ: บัญชีพนักงาน '{username}' ถูกระงับสิทธิ์ในระบบนี้",
-                    details={"username": username, "ip": client_ip},
+                    details={"username": username, "ip": client_ip, "browser_ip": client_ip, "ciam_origin_ip": ciam_origin_ip},
                     triggered_by=f"user:{username}",
                 )
                 try:
@@ -4670,10 +5091,13 @@ def ciam_sso_callback_api():
             user.lastLogin = now_bangkok()
             db.session.commit()
 
-        # 4. Issue Flask-Login session
+        # 4. Issue Flask-Login session with Dual-Timer timestamps
+        now_ts = int(time.time())
         login_user(user, remember=True)
         session["auth_provider"] = "ciam_sso"
         session["is_sso"] = True
+        session["login_at"] = now_ts
+        session["last_activity_at"] = now_ts
 
         # 5. Audit Logging
         try:
@@ -4693,8 +5117,16 @@ def ciam_sso_callback_api():
             category="ciam_sso",
             action="login_success",
             status="success",
+            ip_address=ciam_origin_ip,
             message=f"เข้าสู่ระบบผ่าน Central IAM SSO สำเร็จ: ผู้ใช้ '{user.username}'",
-            details={"username": user.username, "ip": client_ip, "auth_method": "OIDC_PKCE_S256", "is_new": is_new_user},
+            details={
+                "username": user.username,
+                "ip": ciam_origin_ip,
+                "browser_ip": client_ip,
+                "client_ip": client_ip,
+                "auth_method": "OIDC_PKCE_S256",
+                "is_new": is_new_user,
+            },
             triggered_by=f"user:{user.username}",
         )
 
@@ -4714,6 +5146,7 @@ def ciam_sso_callback_api():
             category="ciam_sso",
             action="login_failed",
             status="failed",
+            ip_address=client_ip,
             message=f"การยืนยันตัวตน SSO ล้มเหลว: {str(e)}",
             details={"ip": client_ip, "error": str(e)},
             triggered_by="system:ciam",
@@ -4774,6 +5207,34 @@ def ciam_auth_callback_page():
     Browser landing route for OIDC redirect. Handles Authorization Code
     seamlessly and logs the user into the main application.
     """
+    client_ip = extract_client_ip(request)
+    allowed, retry_after = spoke_rate_limiter.is_allowed(client_ip)
+    if not allowed:
+        TransactionLog.log(
+            category="security",
+            action="IP_RATE_LIMITED",
+            status="warning",
+            ip_address=client_ip,
+            message=f"บล็อก SSO Browser Callback ชั่วคราว: IP '{client_ip}' (รอ {retry_after} วินาที)",
+            details={"ip": client_ip, "retry_after": retry_after, "endpoint": "/auth/callback"},
+            triggered_by="system:bot_defense",
+        )
+        msg = f"คำขอเข้าสู่ระบบถี่เกินกำหนด กรุณารอ {retry_after} วินาที"
+        return redirect(url_for("login") + f"?error={urllib.parse.quote_plus(msg)}")
+
+    cfg = get_ciam_config()
+    if not cfg["ciam_sso_enabled"] or cfg["ciam_break_glass_active"]:
+        TransactionLog.log(
+            category="ciam_sso",
+            action="login_failed",
+            status="failed",
+            ip_address=client_ip,
+            message="การยืนยันตัวตน SSO ล้มเหลว: SSO ถูกปิดใช้งานหรืออยู่ในโหมด Break-Glass",
+            details={"ip": client_ip, "error": "SSO disabled or break-glass active"},
+            triggered_by="system:ciam",
+        )
+        return redirect(url_for("login") + "?error=" + urllib.parse.quote_plus("ระบบ SSO ปิดปรับปรุงชั่วคราว กรุณาเข้าสู่ระบบด้วยรหัสผ่าน"))
+
     err = request.args.get("error") or request.args.get("error_description")
     if err:
         return redirect(url_for("login") + f"?error={urllib.parse.quote_plus(err)}")
@@ -4782,12 +5243,10 @@ def ciam_auth_callback_page():
     if not code:
         return redirect(url_for("login"))
 
-    cfg = get_ciam_config()
     default_redirect = get_canonical_redirect_uri()
     raw_redirect = session.get("sso_redirect_uri") or default_redirect
     redirect_uri = get_canonical_redirect_uri(raw_redirect)
     code_verifier = session.get("sso_verifier")
-    client_ip = request.headers.get("X-Forwarded-For", request.remote_addr)
 
     try:
         token_res = exchange_oauth_code(code, redirect_uri, code_verifier)
@@ -4799,52 +5258,47 @@ def ciam_auth_callback_page():
         full_name = user_info.get("name") or user_info.get("full_name")
         email = user_info.get("email")
         role = user_info.get("group_name") or user_info.get("role")
+        ciam_origin_ip = token_res.get("ciam_origin_ip") or "157.173.219.153"
 
-        # 2. If username not in user_info, decode from id_token / access_token
+        # 2. Decode & strictly verify RS256 signature from id_token / access_token
         if not username and id_token:
-            try:
-                claims = verify_rs256_jwt(id_token, cfg["ciam_base_url"], cfg["ciam_client_id"])
-                username = (claims.get("preferred_username") or claims.get("username") or claims.get("sub") or "").strip()
-                if not username and claims.get("email"):
-                    username = claims["email"].split("@")[0].strip()
-                if not full_name:
-                    full_name = claims.get("name") or claims.get("full_name")
-                if not role:
-                    role = claims.get("group_name") or claims.get("role")
-            except Exception as jwt_err:
-                app.logger.warning(f"CIAM RS256 token verify warning: {jwt_err}")
-                # Fallback: extract payload from JWT parts directly since back-channel HTTPS is already authenticated
-                try:
-                    parts = id_token.strip().split('.')
-                    if len(parts) >= 2:
-                        raw_payload = json.loads(base64url_decode(parts[1]).decode('utf-8'))
-                        username = (raw_payload.get("preferred_username") or raw_payload.get("username") or raw_payload.get("sub") or "").strip()
-                        if not username and raw_payload.get("email"):
-                            username = raw_payload["email"].split("@")[0].strip()
-                        if not full_name:
-                            full_name = raw_payload.get("name") or raw_payload.get("full_name")
-                except Exception:
-                    pass
+            claims = verify_rs256_jwt(id_token, cfg["ciam_base_url"], cfg["ciam_client_id"])
+            username = (claims.get("preferred_username") or claims.get("username") or claims.get("sub") or "").strip()
+            if not username and claims.get("email"):
+                username = claims["email"].split("@")[0].strip()
+            if not full_name:
+                full_name = claims.get("name") or claims.get("full_name")
+            if not email:
+                email = claims.get("email")
+            if not role:
+                role = claims.get("group_name") or claims.get("role")
+            ciam_origin_ip = claims.get("ciam_origin_ip") or ciam_origin_ip
 
         if not username:
             return redirect(url_for("login") + "?error=UserIdentificationFailed")
 
         user = User.query.filter(func.lower(User.username) == username.lower()).first()
         if not user:
-            auto_role = role or cfg["ciam_auto_provision_group"]
+            # Spec D.7.2: Least Privilege Auto-Provisioning
+            auto_role = normalize_spoke_role(cfg["ciam_auto_provision_group"], fallback="Sale")
             user_full_name = full_name or username.title()
             random_pw = secrets.token_urlsafe(16)
             hashed_pw = bcrypt.generate_password_hash(random_pw).decode("utf-8")
+            now_dt = now_bangkok()
 
             user = User(
                 username=username,
                 fullName=user_full_name,
+                email=email or None,
                 password=hashed_pw,
                 role=auto_role,
                 status="active",
                 use_ad_auth=True,
-                createdAt=now_bangkok(),
-                lastLogin=now_bangkok(),
+                password_changed_at=now_dt,
+                must_change_password=False,
+                status_updated_at=now_dt,
+                createdAt=now_dt,
+                lastLogin=now_dt,
             )
             db.session.add(user)
             db.session.commit()
@@ -4853,19 +5307,32 @@ def ciam_auth_callback_page():
                 category="ciam_sso",
                 action="auto_provision_user",
                 status="info",
+                ip_address=ciam_origin_ip,
                 message=f"สร้างบัญชีผู้ใช้ใหม่อัตโนมัติจาก Central IAM: '{username}' (Role: {auto_role})",
-                details={"username": username, "role": auto_role, "ip": client_ip},
+                details={"username": username, "role": auto_role, "ip": ciam_origin_ip, "browser_ip": client_ip},
                 triggered_by="system:ciam",
             )
         else:
             if getattr(user, "status", "active") == "inactive":
+                TransactionLog.log(
+                    category="ciam_sso",
+                    action="account_deactivated",
+                    status="warning",
+                    ip_address=client_ip,
+                    message=f"ปฏิเสธการเข้าสู่ระบบ: บัญชีพนักงาน '{username}' ถูกระงับสิทธิ์ในระบบนี้",
+                    details={"username": username, "ip": client_ip, "browser_ip": client_ip},
+                    triggered_by=f"user:{username}",
+                )
                 return redirect(url_for("login") + "?error=AccountDisabled")
             user.lastLogin = now_bangkok()
             db.session.commit()
 
+        now_ts = int(time.time())
         login_user(user, remember=True)
         session["auth_provider"] = "ciam_sso"
         session["is_sso"] = True
+        session["login_at"] = now_ts
+        session["last_activity_at"] = now_ts
 
         try:
             db.session.add(LoginLog(
@@ -4883,8 +5350,15 @@ def ciam_auth_callback_page():
             category="ciam_sso",
             action="login_success",
             status="success",
+            ip_address=ciam_origin_ip,
             message=f"เข้าสู่ระบบผ่าน Central IAM SSO สำเร็จ: ผู้ใช้ '{user.username}'",
-            details={"username": user.username, "ip": client_ip, "auth_method": "RFC9700_BOUNCE"},
+            details={
+                "username": user.username,
+                "ip": ciam_origin_ip,
+                "browser_ip": client_ip,
+                "client_ip": client_ip,
+                "auth_method": "RFC9700_BOUNCE",
+            },
             triggered_by=f"user:{user.username}",
         )
 
@@ -4896,6 +5370,15 @@ def ciam_auth_callback_page():
 
     except Exception as e:
         app.logger.error(f"Browser SSO callback failed: {e}")
+        TransactionLog.log(
+            category="ciam_sso",
+            action="login_failed",
+            status="failed",
+            ip_address=client_ip,
+            message=f"การยืนยันตัวตน SSO ล้มเหลว: {str(e)}",
+            details={"ip": client_ip, "error": str(e)},
+            triggered_by="system:ciam",
+        )
         return redirect(url_for("login") + f"?error={urllib.parse.quote_plus(str(e))}")
 
 
@@ -4903,29 +5386,54 @@ def ciam_auth_callback_page():
 @roles_required("Administrator")
 def ciam_break_glass_toggle():
     """
-    Spec B.4: Emergency break-glass toggle for ISO 27001 compliance
+    Spec B.4: Emergency break-glass toggle for ISO 27001 compliance + Telegram alert
     """
     data = request.json or {}
-    new_active = bool(data.get("break_glass_active", False))
-    reason = data.get("reason", "Manual emergency toggle by Administrator")
+    if "break_glass_active" in data:
+        new_active = bool(data.get("break_glass_active"))
+    elif "enabled" in data:
+        new_active = bool(data.get("enabled"))
+    else:
+        new_active = False
+
+    reason = (data.get("reason") or "Manual emergency toggle by Administrator").strip()
     admin_user = current_user.username if current_user.is_authenticated else "admin"
-    client_ip = (
-        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        or request.remote_addr
-        or "127.0.0.1"
-    )
+    client_ip = extract_client_ip(request)
+    prev_state = bool(SystemSetting.get_value("ciam_break_glass_active", False))
 
     SystemSetting.set_value("ciam_break_glass_active", "true" if new_active else "false", description="โหมดปลดระบบฉุกเฉิน", data_type="boolean")
+    invalidate_ciam_config_cache()
 
     status_str = "ENABLED" if new_active else "DISABLED"
     TransactionLog.log(
         category="security_break_glass",
         action="toggle_break_glass",
         status="warning" if new_active else "success",
+        ip_address=client_ip,
         message=f"สลับสถานะระบบ Break-Glass: {status_str} โดย '{admin_user}' (เหตุผล: {reason})",
-        details={"break_glass_active": new_active, "reason": reason, "admin": admin_user, "ip": client_ip},
+        details={
+            "break_glass_active": new_active,
+            "prev_state": prev_state,
+            "reason": reason,
+            "admin": admin_user,
+            "ip": client_ip,
+        },
         triggered_by=f"user:{admin_user}",
     )
+
+    # Spec B.4 Step 3: Emergency Telegram Alert (asynchronous daemon thread inside send_telegram_msg)
+    try:
+        alert_icon = "🚨" if new_active else "✅"
+        alert_msg = (
+            f"{alert_icon} <b>[QT-Online ISO 27001 Alert] Break-Glass Mode {status_str}</b>\n"
+            f"• ผู้ดำเนินการ: <code>{admin_user}</code>\n"
+            f"• IP Address: <code>{client_ip}</code>\n"
+            f"• เหตุผล: {reason}\n"
+            f"• เวลา: {now_bangkok().strftime('%d/%m/%Y %H:%M:%S')}"
+        )
+        send_telegram_msg(alert_msg)
+    except Exception as tg_err:
+        app.logger.warning(f"Break-glass telegram alert notice: {tg_err}")
 
     return jsonify({
         "success": True,
@@ -4940,9 +5448,9 @@ def ciam_break_glass_toggle():
 @roles_required("Administrator")
 def get_ciam_settings_spec():
     """
-    Spec A.1: Retrieve active CIAM configuration with masked secret
+    Spec A.1 & H (v2.15.0): Retrieve active CIAM configuration with masked secret
     """
-    cfg = get_ciam_config()
+    cfg = get_ciam_config(use_cache=False)
     setting_row = SystemSetting.query.filter_by(key="ciam_base_url").first()
     updated_at_local = ensure_bangkok(setting_row.updated_at) if setting_row else now_bangkok()
 
@@ -4957,6 +5465,9 @@ def get_ciam_settings_spec():
             "ciam_ad_gateway_url": cfg["ciam_ad_gateway_url"],
             "ciam_auto_provision_group": cfg["ciam_auto_provision_group"],
             "ciam_session_ttl_minutes": cfg["ciam_session_ttl_minutes"],
+            "ciam_idle_timeout_minutes": cfg["ciam_idle_timeout_minutes"],
+            "ciam_idle_warning_seconds": cfg["ciam_idle_warning_seconds"],
+            "framework_version": CIAM_FRAMEWORK_VERSION,
             "updated_at": updated_at_local.isoformat() if updated_at_local else None,
         }
     }), 200
@@ -4966,7 +5477,7 @@ def get_ciam_settings_spec():
 @roles_required("Administrator")
 def update_ciam_settings_spec():
     """
-    Spec A.2: Real-time update of CIAM settings in system_settings
+    Spec A.2 & H (v2.15.0): Real-time update of CIAM settings in system_settings
     """
     data = request.json or {}
     admin_user = current_user.username if current_user.is_authenticated else "admin"
@@ -5005,36 +5516,57 @@ def update_ciam_settings_spec():
         changed_fields.append("ciam_ad_gateway_url")
 
     if "ciam_auto_provision_group" in data:
-        SystemSetting.set_value("ciam_auto_provision_group", str(data["ciam_auto_provision_group"]).strip(), data_type="string")
+        norm_role = normalize_spoke_role(str(data["ciam_auto_provision_group"]), fallback="Sale")
+        SystemSetting.set_value("ciam_auto_provision_group", norm_role, data_type="string")
         changed_fields.append("ciam_auto_provision_group")
 
     if "ciam_session_ttl_minutes" in data:
         try:
-            val_int = int(data["ciam_session_ttl_minutes"])
+            val_int = max(30, min(1440, int(data["ciam_session_ttl_minutes"])))
             SystemSetting.set_value("ciam_session_ttl_minutes", str(val_int), data_type="integer")
             changed_fields.append("ciam_session_ttl_minutes")
         except Exception:
             pass
 
-    client_ip = (
-        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        or request.remote_addr
-        or "127.0.0.1"
-    )
+    if "ciam_idle_timeout_minutes" in data:
+        try:
+            val_int = max(5, min(1440, int(data["ciam_idle_timeout_minutes"])))
+            SystemSetting.set_value("ciam_idle_timeout_minutes", str(val_int), data_type="integer")
+            changed_fields.append("ciam_idle_timeout_minutes")
+        except Exception:
+            pass
+
+    if "ciam_idle_warning_seconds" in data:
+        try:
+            val_int = max(15, min(300, int(data["ciam_idle_warning_seconds"])))
+            SystemSetting.set_value("ciam_idle_warning_seconds", str(val_int), data_type="integer")
+            changed_fields.append("ciam_idle_warning_seconds")
+        except Exception:
+            pass
+
+    invalidate_ciam_config_cache()
+    client_ip = extract_client_ip(request)
 
     TransactionLog.log(
         category="system_setting",
         action="update_ciam_settings",
         status="success",
+        ip_address=client_ip,
         message=f"แก้ไขการตั้งค่าระบบ Central IAM SSO โดย '{admin_user}' ({len(changed_fields)} ฟิลด์)",
         details={"changed_fields": changed_fields, "admin": admin_user, "ip": client_ip},
         triggered_by=f"user:{admin_user}",
     )
 
+    cfg = get_ciam_config(use_cache=False)
     return jsonify({
         "success": True,
         "message": "CIAM settings updated successfully.",
         "changed_fields": changed_fields,
+        "sessionPolicy": {
+            "idleTimeoutMinutes": cfg["ciam_idle_timeout_minutes"],
+            "idleWarningSeconds": cfg["ciam_idle_warning_seconds"],
+            "sessionTtlMinutes": cfg["ciam_session_ttl_minutes"],
+        },
     }), 200
 
 
@@ -5967,6 +6499,15 @@ def create_sap_so_api(po_id):
     })
 
 
+@app.route("/api/ai/status", methods=["GET"])
+@login_required
+def get_ai_status_api():
+    """Lightweight authenticated status endpoint for AI Copilot Floating Widget (all roles)."""
+    return jsonify({
+        "enabled": bool(SystemSetting.get_value("ai_copilot_enabled", False))
+    }), 200
+
+
 @app.route("/api/settings/ai", methods=["GET"])
 @roles_required("Administrator")
 def get_ai_settings_api():
@@ -6542,9 +7083,12 @@ def ai_chat_api():
                         data=payload,
                         headers={
                             "Content-Type": "application/json",
+                            "Cache-Control": "no-store, no-cache, must-revalidate, private",
+                            "Pragma": "no-cache",
                             "X-No-Model-Training": "true",
                             "X-Data-Retention": "none",
                             "X-OpenAI-Data-Usage-Opt-Out": "true",
+                            "X-Enterprise-Data-Sovereignty": "Window-Asia-Internal-Only-No-Training",
                         }
                     )
                     with urllib.request.urlopen(req, timeout=20) as resp:

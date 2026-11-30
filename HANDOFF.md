@@ -1,19 +1,19 @@
 # Project Handoff Document - QT-Online
 
-**Date:** 2026-11-04  
+**Date:** 2026-11-30  
 **Repository:** `https://github.com/nchaiwat/QTOnline.git` (`main` branch)  
 **Production Server:** VPS `srv832658` (`qol.windowasia.com`)  
 
 ---
 
-## 📌 สรุปสถานะระบบและงานคงค้างสำหรับ Session ถัดไป (Checkpoint: 2026-11-04)
-- **สถานะ Git:** ล่าสุดที่ `origin/main` (`commit: 1c29d37`) ไม่มีไฟล์ค้าง
+## 📌 สรุปสถานะระบบและงานคงค้างสำหรับ Session ถัดไป (Checkpoint: 2026-11-30)
+- **สถานะ Git:** อัปเกรดระบบความปลอดภัย **CIAM Spoke Enterprise Integration Specification v2.15.0** ครบทั้ง 3 Phases พร้อมทดสอบผ่าน 100%
 - **สถานะ Local Development Server:** รันเป็น Background Daemon อยู่บน `http://localhost:8080/` (Health Check: `200 OK`)
-- **การเปลี่ยนแปลงและฟีเจอร์ที่ทำสำเร็จในรอบนี้ (Updates 21 - 24):**
-  1. **Update 21:** แก้ไขปัญหา Local Server Crash บน Windows Python 3.14 (WinError 10014) จาก Werkzeug Reloader
-  2. **Update 22:** ตรวจสอบและวินิจฉัยปัญหาการเชื่อมต่อ SAP B1 บน VPS ที่เกิด 502 Bad Gateway จากการเชื่อมต่อ Cloudflare Edge ไปยัง Origin Gateway
-  3. **Update 23:** อัปเดตและทดสอบ Bot Token & Group ID ใหม่ของระบบ Telegram Notification ส่งข้อความทดสอบและแจ้งเตือนสำเร็จ 100%
-  4. **Update 24:** ปรับปรุงระบบโปรโมชั่น Buy X Get Y (แถมสินค้าชนิดเดียวกัน) ให้แถมครบทุกชนิดที่เข้าเงื่อนไข และจัดเรียงแถวของแถมต่อท้ายสินค้าชนิดเดียวกันทันที
+- **การเปลี่ยนแปลงและฟีเจอร์ที่ทำสำเร็จในรอบนี้ (Update 25):**
+  1. **Update 25 (CIAM v2.15.0 Full Compliance — Zero Production Regression):**
+     - **Phase 1 (Foundation, Audit IP & v2.13/v2.15 Handshake):** เพิ่มคอลัมน์ `transaction_logs.ip_address NOT NULL` + Index `idx_trans_logs_ip`, เพิ่ม `users.status_updated_at`, ส่ง `"framework_version": "2.15.0"` + Header `X-CIAM-Framework-Version`, รองรับ `X-CIAM-Origin-IP` และ Local Password Provisioning ใน `POST /api/v1/directory/accounts` (+ fallback `/api/directory/accounts`), Protected Admin Guard, No Blind Re-activation (D.6), แก้บั๊ก Break-Glass Toggle + ส่งแจ้งเตือน Telegram, แก้ `initAiCopilotWidget()` ให้เรียก `/api/ai/status` ได้ทุก Role และเพิ่ม Zero-Training Headers ครบถ้วน
+     - **Phase 2 (3-Layer Bot Defense & Configurable Dual-Timer Idle Timeout):** ติดตั้ง Layer 1 (10 req/60s + Corporate Whitelist + `Retry-After`), Layer 2 (`corporate_fax`, `security_honey` silent 401), Layer 3 (`< 400ms` timing guard) บน `/login`; เพิ่มตัวตั้งค่า `ciam_idle_timeout_minutes` (ค่าเริ่มต้น `60` นาทีเพื่อคงพฤติกรรม Production เดิม ปรับเป็น `30`/`60`/`120` ได้ในหน้า Settings) และ `ciam_idle_warning_seconds` (`60` วินาที) พร้อม Server-side Guard (`@app.before_request`), `POST /api/auth/keep-alive`, Warning Countdown Modal และแบนเนอร์ `?reason=idle_timeout` บน `login.html`
+     - **Phase 3 (Local Password Policy 8–16 Chars & 90-Day Rotation):** เพิ่ม `users.password_changed_at` และ `users.must_change_password` (ตั้ง `FALSE` สำหรับบัญชีเดิมเพื่อไม่ให้ผู้ใช้ Production ติดล็อกทันทีหลัง Deploy และยกเว้นบัญชี AD/SSO 100%), ปรับเกณฑ์รหัสผ่านเป็น 8–16 ตัวอักษร + ห้ามมี Username + Checklist 6 ข้อแบบเรียลไทม์ พร้อม Interception เฉพาะบัญชี Local ที่ครบกำหนด
 - **สิ่งที่จะทำต่อในรอบถัดไป:**
   1. ทดสอบการสร้าง/บันทึกใบเสนอราคาจริงที่มีสินค้าแถมหลายชนิดร่วมกับโปรโมชั่นในหน้า UI Create/Edit QT
   2. ตรวจสอบการเชื่อมต่อ SAP B1 Service Layer บน VPS เมื่อทีม Network ตรวจสอบ Cloudflare Tunnel / Origin Gateway เรียบร้อยแล้ว
@@ -99,6 +99,24 @@
   - **Frontend (`app.html`):** ในฟังก์ชัน `applyPromotionState` ทำการวนลูปรายการ `free_gifts` และใช้ `poItems.splice(targetIndex + 1, 0, giftItem)` แทรกแถวสินค้าของแถมเข้าไปอยู่ต่อจากแถวสินค้าหลักที่เป็นคู่แถมของชนิดนั้นๆ ทันที
   - **Database & Data Ordering (`models.py`):** กำหนด `order_by="POItem.id"` ในความสัมพันธ์ `items` ของโมเดล `PurchaseOrder` ทำให้ลำดับแถวในตารางหน้าจอ, ใบเสนอราคาฉบับพิมพ์ (PDF `po_print.html`), หน้าจอลูกค้า (Customer Portal) และการยิงเอกสารเข้า SAP B1 Service Layer DocumentLines เรียงลำดับต่อกันอย่างแม่นยำ
   - **Business Logic Protection:** สินค้าแถมยังคงกำหนด `isGift: true` และราคา 0.00 บาท โดยไม่มีผลกระทบต่อยอดเงินรวมและส่วนลดใบเสนอราคาแต่อย่างใด
+
+### 25. อัปเกรดมาตรฐานความปลอดภัย CIAM Spoke Enterprise Integration Specification v2.15.0 (ครบทั้ง 3 Phases)
+- **ภาพรวม:** อัปเกรดระบบจาก CIAM Spoke v2.7.0/v2.8.0 เป็นมาตรฐาน **v2.15.0** โดยออกแบบแบบ **Zero Production Regression** (ไม่กระทบ Logic ใบเสนอราคา, โปรโมชั่น, SAP B1, Customer Portal `/p/<token>` และไม่บังคับผู้ใช้เดิมเปลี่ยนรหัสผ่านทันทีหลัง Deploy)
+- **Phase 1 — Foundation, Audit Trail IP & v2.13/v2.15 Handshake:**
+  - **Database Migration ([scripts/migrate_ciam_v2_15.py](file:///d:/Python/PO-Online/scripts/migrate_ciam_v2_15.py)):** เพิ่มคอลัมน์ `transaction_logs.ip_address VARCHAR(50) NOT NULL` (Backfill ค่าเดิม + Index `idx_trans_logs_ip`), เพิ่ม `users.status_updated_at`, `users.password_changed_at`, และ `users.must_change_password` (Default `FALSE` สำหรับบัญชีเดิม)
+  - **`TransactionLog.log()` ([models.py](file:///d:/Python/PO-Online/models.py)):** สกัด Client IP อัตโนมัติจาก Header (`CF-Connecting-IP` → `X-CIAM-Origin-IP` → `X-Origin-IP` → `X-Forwarded-For[0]` → `X-Real-IP` → `remote_addr`) และใช้ `'127.0.0.1 (SYSTEM)'` สำหรับ Background/System Jobs เสมอ
+  - **Directory & SSO APIs ([app.py](file:///d:/Python/PO-Online/app.py), [utils_ciam.py](file:///d:/Python/PO-Online/utils_ciam.py)):** ส่ง `"framework_version": "2.15.0"` และ Header `X-CIAM-Framework-Version: 2.15.0`, รองรับ Route สำรอง `/api/directory/accounts`, รองรับ Local Password Provisioning (`use_ad_auth: false`, `password`, `must_change_password`), เพิ่ม Protected Admin Guard ป้องกันการระงับ `admin` หรือ Admin คนสุดท้าย, แก้ไข `execute_ciam_command("PROVISION_USER")` ไม่ให้ Re-activate บัญชีที่ปิดอยู่ (D.6), บังคับ Fail-Closed บน `verify_rs256_jwt`
+  - **Bug Fixes & AI Compliance:** แก้บั๊ก Break-Glass Toggle ใน [app.html](file:///d:/Python/PO-Online/app.html) (`enabled` vs `break_glass_active`) พร้อมถามเหตุผลและส่งแจ้งเตือน Telegram, แก้ Dropdown `ciam-auto-provision-group` ให้ตรง Role จริง (`Sale`, `Sale Admin`, `Administrator`), เพิ่ม `GET /api/ai/status` ให้ Sale/Sale Admin ใช้ Widget AI ได้เมื่อเปิดใช้งาน และเพิ่ม Zero-Training Privacy Headers ครบชุด
+- **Phase 2 — 3-Layer Bot Defense (หมวด F) & Configurable Dual-Timer Session Idle Timeout (หมวด H):**
+  - **3-Layer Bot Defense:** 1) `SpokeRateLimiter` 10 req/60s พร้อม Corporate IP Whitelist + `Retry-After` Header + Log `IP_RATE_LIMITED` ครอบ `/login` และ SSO Callbacks, 2) Decoy Honeypot (`corporate_fax`, `security_honey`) ซ่อน Off-screen ตอบเงียบ 401 + Log `BOT_HONEYPOT_DETECTED`, 3) Submission Velocity Guard `< 400ms` บน `/login` + Log `BOT_TIMING_VIOLATION`
+  - **Configurable Per-App Idle Timeout:** เพิ่มคีย์ `ciam_idle_timeout_minutes` (ค่าเริ่มต้น `60` นาที) และ `ciam_idle_warning_seconds` (`60` วินาที) ร่วมกับ `ciam_session_ttl_minutes` (`480` นาที) ปรับค่าได้แบบ Real-time จากหน้า System Settings ([app.html](file:///d:/Python/PO-Online/app.html)), Server-side `@app.before_request` Guard (ยกเว้น `/p/`, `/api/p/`, `/api/v1/directory/`, `/auth/`, `/health`), `POST /api/auth/keep-alive`, Warning Countdown Modal 60 วินาทีพร้อมปุ่ม `[ขยายเวลาใช้งาน]` และแบนเนอร์ `?reason=idle_timeout` บน [login.html](file:///d:/Python/PO-Online/login.html)
+- **Phase 3 — Local Password Policy (8–16 Chars) & 90-Day Forced Rotation (หมวด G):**
+  - บังคับใช้เฉพาะบัญชี Local (`use_ad_auth == False`) — บัญชี AD/SSO ได้รับการยกเว้น 100%
+  - ปรับความซับซ้อนรหัสผ่านเป็น 8–16 ตัวอักษร, ตัวใหญ่, ตัวเล็ก, ตัวเลข, อักขระพิเศษชุดเต็ม และห้ามมี Username ในรหัสผ่าน พร้อม Real-time 6-item Checklist และ Forced Modal ใน `#change-password-modal` (`POST /api/change_password` และ Alias `/api/auth/local/change-password`)
+- **การทดสอบยืนยันบน Local:**
+  - รัน `.\venv\Scripts\python.exe scripts\migrate_ciam_v2_15.py` สำเร็จ
+  - รัน `.\venv\Scripts\python.exe tests\test_ciam_v2_15.py` ผ่านครบทั้ง 20 Assertions และลบข้อมูลทดสอบชั่วคราวออกเรียบร้อย
+  - ตรวจสอบ Syntax ด้วย `py_compile` และ `node --check` บน [login.html](file:///d:/Python/PO-Online/login.html) และ [app.html](file:///d:/Python/PO-Online/app.html) ผ่าน 100%
 
 ---
 

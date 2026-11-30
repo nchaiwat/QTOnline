@@ -156,6 +156,9 @@ class User(UserMixin, db.Model):
     signature_image = db.Column(db.Text, nullable=True)
     status = db.Column(db.String(20), default="active")
     use_ad_auth = db.Column(db.Boolean, default=True)
+    password_changed_at = db.Column(db.DateTime, default=now_bangkok, nullable=True)
+    must_change_password = db.Column(db.Boolean, default=False, nullable=False)
+    status_updated_at = db.Column(db.DateTime, default=now_bangkok, nullable=True)
     sap_account = db.Column(db.String(100), nullable=True)
     sap_password = db.Column(db.String(255), nullable=True)
     can_use_sap_api = db.Column(db.Boolean, default=False)
@@ -165,8 +168,11 @@ class User(UserMixin, db.Model):
     def to_dict(self):
         created_local = ensure_bangkok(self.createdAt)
         last_login_local = ensure_bangkok(self.lastLogin)
+        pw_changed_local = ensure_bangkok(getattr(self, "password_changed_at", None))
+        status_updated_local = ensure_bangkok(getattr(self, "status_updated_at", None))
         sap_acc = getattr(self, "sap_account", "") or ""
         can_sap = bool(getattr(self, "can_use_sap_api", False))
+        must_change_pw = bool(getattr(self, "must_change_password", False))
         return {
             "id": self.id,
             "username": self.username,
@@ -182,6 +188,10 @@ class User(UserMixin, db.Model):
             "status": getattr(self, "status", "active"),
             "useAdAuth": getattr(self, "use_ad_auth", True),
             "use_ad_auth": getattr(self, "use_ad_auth", True),
+            "mustChangePassword": must_change_pw,
+            "must_change_password": must_change_pw,
+            "passwordChangedAt": pw_changed_local.isoformat() if pw_changed_local else None,
+            "statusUpdatedAt": status_updated_local.isoformat() if status_updated_local else None,
             "sapAccount": sap_acc,
             "sap_account": sap_acc,
             "canUseSapApi": can_sap,
@@ -1089,12 +1099,41 @@ class TransactionLog(db.Model):
     category = db.Column(db.String(50), nullable=False, index=True)  # ciam_sso, security_break_glass, system_setting
     action = db.Column(db.String(100), nullable=False)
     status = db.Column(db.String(20), default="success")  # success, failed, warning, info
+    ip_address = db.Column(db.String(50), nullable=False, default="127.0.0.1 (SYSTEM)", index=True)
     message = db.Column(db.String(500), nullable=False)
     details = db.Column(db.Text, nullable=True)  # JSON string
     records_count = db.Column(db.Integer, default=0)
     duration_ms = db.Column(db.Integer, default=0)
     triggered_by = db.Column(db.String(100), nullable=False)  # user:<username>, system:ciam
     created_at = db.Column(db.DateTime, default=now_bangkok, index=True)
+
+    @staticmethod
+    def _resolve_ip(ip_address=None, details=None) -> str:
+        """Resolve client IP or fallback to '127.0.0.1 (SYSTEM)' (never NULL or empty)."""
+        candidate = (str(ip_address).split(",")[0].strip() if ip_address else "")
+        if not candidate and isinstance(details, dict):
+            raw_det_ip = details.get("ip") or details.get("client_ip") or details.get("clientIp")
+            if raw_det_ip:
+                candidate = str(raw_det_ip).split(",")[0].strip()
+        if not candidate:
+            try:
+                from flask import has_request_context, request as flask_request
+                if has_request_context():
+                    raw_hdr = (
+                        flask_request.headers.get("CF-Connecting-IP")
+                        or flask_request.headers.get("X-CIAM-Origin-IP")
+                        or flask_request.headers.get("X-Origin-IP")
+                        or flask_request.headers.get("X-Forwarded-For")
+                        or flask_request.headers.get("X-Real-IP")
+                        or flask_request.remote_addr
+                    )
+                    if raw_hdr:
+                        candidate = str(raw_hdr).split(",")[0].strip()
+            except Exception:
+                pass
+        if not candidate:
+            candidate = "127.0.0.1 (SYSTEM)"
+        return candidate[:50]
 
     @classmethod
     def log(
@@ -1107,8 +1146,10 @@ class TransactionLog(db.Model):
         triggered_by: str = "system",
         records_count: int = 0,
         duration_ms: int = 0,
+        ip_address: str = None,
     ):
         try:
+            resolved_ip = cls._resolve_ip(ip_address=ip_address, details=details)
             if isinstance(details, (dict, list)):
                 import json
                 details_str = json.dumps(details, ensure_ascii=False)
@@ -1119,6 +1160,7 @@ class TransactionLog(db.Model):
                 category=category,
                 action=action,
                 status=status,
+                ip_address=resolved_ip,
                 message=message[:500],
                 details=details_str,
                 records_count=records_count,
@@ -1140,17 +1182,21 @@ class TransactionLog(db.Model):
         created_local = ensure_bangkok(self.created_at)
         formatted_date = created_local.strftime("%d-%m-%Y %H:%M:%S") if created_local else None
 
-        client_ip = None
+        client_ip = (getattr(self, "ip_address", None) or "").strip() or None
         user_name = None
         if self.details:
             try:
                 import json
                 details_obj = json.loads(self.details) if isinstance(self.details, str) else self.details
                 if isinstance(details_obj, dict):
-                    client_ip = details_obj.get("ip") or details_obj.get("client_ip") or details_obj.get("clientIp")
-                    user_name = details_obj.get("username")
+                    if not client_ip:
+                        client_ip = details_obj.get("ip") or details_obj.get("client_ip") or details_obj.get("clientIp")
+                    user_name = details_obj.get("username") or details_obj.get("user")
             except Exception:
                 pass
+
+        if not client_ip:
+            client_ip = "127.0.0.1 (SYSTEM)"
 
         triggered_display = self.triggered_by or "-"
         if triggered_display.startswith("user:"):
@@ -1171,8 +1217,8 @@ class TransactionLog(db.Model):
             "triggered_by": triggered_display,
             "username": user_name or triggered_display,
             "user_username": user_name or triggered_display,
-            "ip_address": client_ip or "-",
-            "ip": client_ip or "-",
+            "ip_address": client_ip,
+            "ip": client_ip,
             "createdAt": formatted_date,
             "created_at": formatted_date,
             "createdAtIso": created_local.isoformat() if created_local else None,
