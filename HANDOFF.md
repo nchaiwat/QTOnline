@@ -1,21 +1,20 @@
 # Project Handoff Document - QT-Online
 
-**Date:** 2026-11-30  
+**Date:** 2026-12-02  
 **Repository:** `https://github.com/nchaiwat/QTOnline.git` (`main` branch)  
 **Production Server:** VPS `srv832658` (`qol.windowasia.com`)  
 
 ---
 
-## 📌 สรุปสถานะระบบและงานคงค้างสำหรับ Session ถัดไป (Checkpoint: 2026-11-30)
-- **สถานะ Git:** ล่าสุดที่ `origin/main` (`commit: 8bcc1e6`) ไม่มีไฟล์ค้าง (อัปเกรด **CIAM Spoke Enterprise Integration Specification v2.15.0** ครบทั้ง 3 Phases พร้อมทดสอบผ่าน 20/20 Assertions)
-- **สถานะ Local Development Server:** รันเป็น Background Daemon อยู่บน `http://localhost:8080/` (Health Check: `200 OK`)
-- **การเปลี่ยนแปลงและฟีเจอร์ที่ทำสำเร็จในรอบนี้ (Update 25):**
-  1. **Update 25 (CIAM v2.15.0 Full Compliance — Zero Production Regression):**
-     - **Phase 1 (Foundation, Audit IP & v2.13/v2.15 Handshake):** เพิ่มคอลัมน์ `transaction_logs.ip_address NOT NULL` + Index `idx_trans_logs_ip`, เพิ่ม `users.status_updated_at`, ส่ง `"framework_version": "2.15.0"` + Header `X-CIAM-Framework-Version`, รองรับ `X-CIAM-Origin-IP` และ Local Password Provisioning ใน `POST /api/v1/directory/accounts` (+ fallback `/api/directory/accounts`), Protected Admin Guard, No Blind Re-activation (D.6), แก้บั๊ก Break-Glass Toggle + ส่งแจ้งเตือน Telegram, แก้ `initAiCopilotWidget()` ให้เรียก `/api/ai/status` ได้ทุก Role และเพิ่ม Zero-Training Headers ครบถ้วน
-     - **Phase 2 (3-Layer Bot Defense & Configurable Dual-Timer Idle Timeout):** ติดตั้ง Layer 1 (10 req/60s + Corporate Whitelist + `Retry-After`), Layer 2 (`corporate_fax`, `security_honey` silent 401), Layer 3 (`< 400ms` timing guard) บน `/login`; เพิ่มตัวตั้งค่า `ciam_idle_timeout_minutes` (ค่าเริ่มต้น `60` นาทีเพื่อคงพฤติกรรม Production เดิม ปรับเป็น `30`/`60`/`120` ได้ในหน้า Settings) และ `ciam_idle_warning_seconds` (`60` วินาที) พร้อม Server-side Guard (`@app.before_request`), `POST /api/auth/keep-alive`, Warning Countdown Modal และแบนเนอร์ `?reason=idle_timeout` บน `login.html`
-     - **Phase 3 (Local Password Policy 8–16 Chars & 90-Day Rotation):** เพิ่ม `users.password_changed_at` และ `users.must_change_password` (ตั้ง `FALSE` สำหรับบัญชีเดิมเพื่อไม่ให้ผู้ใช้ Production ติดล็อกทันทีหลัง Deploy และยกเว้นบัญชี AD/SSO 100%), ปรับเกณฑ์รหัสผ่านเป็น 8–16 ตัวอักษร + ห้ามมี Username + Checklist 6 ข้อแบบเรียลไทม์ พร้อม Interception เฉพาะบัญชี Local ที่ครบกำหนด
+## 📌 สรุปสถานะระบบและงานคงค้างสำหรับ Session ถัดไป (Checkpoint: 2026-12-02)
+- **สถานะ Git:** อัปเกรด **CIAM Spoke Enterprise Integration Specification v2.16.0** ครบสมบูรณ์ (Zero Database Migration, Zero Production Regression) พร้อม Push ขึ้น `origin/main`
+- **สถานะ Local Development Server:** รันเป็น Background Daemon อยู่บน `http://127.0.0.1:8080/` (`framework_version: 2.16.0`, Health Check: `200 OK`)
+- **การเปลี่ยนแปลงและฟีเจอร์ที่ทำสำเร็จในรอบนี้ (Update 26):**
+  1. **Update 26 (CIAM v2.16.0 Full Compliance — Clock-Skew-Proof HMAC Login Challenge & In-App System Blueprint):**
+     - **Clock-Skew-Proof Bot Timing Guard & Password Manager Compatibility (หมวด F.4, F.5):** อัปเกรด `utils_ciam.py`, `app.py`, และ `login.html` ให้ใช้ `GET /api/v1/auth/login-challenge` (HMAC-SHA256 Token + `Cache-Control: no-store`) คำนวณเฉพาะเวลาฝั่ง Server (`350ms`–`24h`) พร้อม Header `X-Challenge-Expired: 1` สำหรับ Auto-refresh และ Monotonic Fallback (`client_elapsed_ms`), ปรับ `autocomplete="username"` / `autocomplete="current-password"` รองรับ Browser/Google Password Manager และอัปเดต `CIAM_FRAMEWORK_VERSION = "2.16.0"`
+     - **Mandatory In-App System Blueprint & AI Docs-as-Code Standard (หมวด I ข้อ 15):** สร้างชุดเอกสาร 5 ไฟล์มาตรฐานใน `docs/blueprint/*.md` (`01-architecture.md` .. `05-decisions-and-gotchas.md`) พร้อม Mermaid Diagrams และกฎ ISO 27001 Zero-Secrets, เพิ่ม Admin-Only APIs (`GET /api/v1/system/blueprint` และ `/export` พร้อม RBAC 403 Guard + Audit Log `VIEW_SYSTEM_BLUEPRINT` / `EXPORT_SYSTEM_BLUEPRINT`), เพิ่มแท็บ **System Blueprint (Admin)** ใน `#page-settings` ของ `app.html` (Lazy-loaded Mermaid.js, Search Highlight, Export `.md`, พิมพ์ / Save PDF), และเพิ่มกฎ **"No Doc, No Done"** ใน `AGENTS.md`
 - **สิ่งที่จะทำต่อในรอบถัดไป:**
-  1. Deploy Update 25 บน VPS Production (`srv832658`) พร้อม Backup ฐานข้อมูล, Rebuild `web`, รัน `scripts/migrate_ciam_v2_15.py` และพิจารณาปรับ `ciam_idle_timeout_minutes` (เช่น 30 หรือ 60 นาที) ในหน้า Settings
+  1. Deploy Update 25 + Update 26 บน VPS Production (`srv832658`) พร้อม Backup ฐานข้อมูล, Rebuild `web`, รัน `scripts/migrate_ciam_v2_15.py` (กรณี Update 25 ยังไม่เคยรันบน VPS), และตรวจสอบแท็บ `System Blueprint (Admin)`
   2. ทดสอบการสร้าง/บันทึกใบเสนอราคาจริงที่มีสินค้าแถมหลายชนิดร่วมกับโปรโมชั่นในหน้า UI Create/Edit QT
   3. ตรวจสอบการเชื่อมต่อ SAP B1 Service Layer บน VPS เมื่อทีม Network ตรวจสอบ Cloudflare Tunnel / Origin Gateway เรียบร้อยแล้ว
 
@@ -118,6 +117,21 @@
   - รัน `.\venv\Scripts\python.exe scripts\migrate_ciam_v2_15.py` สำเร็จ
   - รัน `.\venv\Scripts\python.exe tests\test_ciam_v2_15.py` ผ่านครบทั้ง 20 Assertions และลบข้อมูลทดสอบชั่วคราวออกเรียบร้อย
   - ตรวจสอบ Syntax ด้วย `py_compile` และ `node --check` บน [login.html](file:///d:/Python/PO-Online/login.html) และ [app.html](file:///d:/Python/PO-Online/app.html) ผ่าน 100%
+
+### 26. อัปเกรดมาตรฐานความปลอดภัย CIAM Spoke Enterprise Integration Specification v2.16.0
+- **ภาพรวม:** อัปเกรดระบบจาก CIAM Spoke v2.15.0 เป็นมาตรฐาน **v2.16.0** โดยไม่ต้องปรับ Schema ฐานข้อมูลเพิ่มเติม (Zero DB Migration) และคงการทำงานของ Business Logic รวมถึง UX/UI เดิม 100%
+- **Clock-Skew-Proof Bot Timing Guard & Password Manager Compatibility (หมวด F.4, F.5):**
+  - **[utils_ciam.py](file:///d:/Python/PO-Online/utils_ciam.py):** ปรับ `CIAM_FRAMEWORK_VERSION = "2.16.0"` (พร้อม `User-Agent` ของทุก Outbound Request), เพิ่มฟังก์ชัน `create_login_challenge()` และ `verify_login_challenge()` (HMAC-SHA256 เปรียบเทียบเวลาฝั่ง Server เท่านั้น: `< 350ms` → `TOO_FAST`, `> 24h` → `EXPIRED_CHALLENGE`, Bad Sig → `INVALID_SIGNATURE`)
+  - **[app.py](file:///d:/Python/PO-Online/app.py):** เพิ่ม `GET /api/v1/auth/login-challenge` (+ alias `/api/auth/login-challenge`, `Cache-Control: no-store` และเพิ่มเข้า `exempt_prefixes` ของ Session Guard), อัปเกรด Layer 3 ใน `POST /login` ให้ตรวจสอบ `login_challenge` เป็นหลัก พร้อมส่ง Header `X-Challenge-Expired: 1` เมื่อ Token หมดอายุ/ไม่ถูกต้อง และรองรับ Monotonic Fallback `client_elapsed_ms`
+  - **[login.html](file:///d:/Python/PO-Online/login.html):** ปรับ `autocomplete="username"` และ `autocomplete="current-password"` ให้รองรับ Google/Browser Password Manager (พร้อม `autocomplete="off"` บน Honeypot), โหลด `login-challenge` อัตโนมัติเมื่อหน้าโหลด, จับ `performance.now()` เป็น Fallback, และ Auto-refresh Challenge เมื่อได้รับ `X-Challenge-Expired: 1`
+- **Mandatory In-App System Blueprint & AI Docs-as-Code (หมวด I ข้อ 15):**
+  - **Docs-as-Code (`docs/blueprint/`):** สร้างครบทั้ง 5 ไฟล์มาตรฐาน (`01-architecture.md`, `02-business-flows.md`, `03-functions-catalog.md`, `04-data-and-api.md`, `05-decisions-and-gotchas.md`) พร้อม Mermaid Diagrams และยึดกฎ ISO 27001 Zero-Secrets
+  - **Admin-Only Blueprint APIs ([app.py](file:///d:/Python/PO-Online/app.py)):** เพิ่ม `GET /api/v1/system/blueprint` (+ `/api/system/blueprint`) และ `GET /api/v1/system/blueprint/export` (+ `/api/system/blueprint/export`) พร้อม RBAC Guard (`Administrator`/`Auditor` เท่านั้น, Role อื่นได้ `403`) และบันทึก Audit Log (`VIEW_SYSTEM_BLUEPRINT`, `EXPORT_SYSTEM_BLUEPRINT`) พร้อม Client IP จริงลง `transaction_logs`
+  - **System Blueprint Tab ([app.html](file:///d:/Python/PO-Online/app.html)):** เพิ่มแท็บที่ 6 `System Blueprint (Admin)` ใน `#page-settings` รองรับสารบัญ 5 หมวด, ค้นหาพร้อม Highlight text nodes, แสดงผล Markdown + Lazy-loaded Mermaid.js (ไม่เพิ่มภาระการโหลดให้ผู้ใช้ทั่วไป), Export `.md`, และพิมพ์ / Save PDF ในหน้าต่างแยก
+  - **AI Governance ([AGENTS.md](file:///d:/Python/PO-Online/AGENTS.md)):** เพิ่มกฎ **"No Doc, No Done"** ให้ AI อ่านและอัปเดต `docs/blueprint/*.md` ทุกครั้งที่แก้สถาปัตยกรรม/API
+- **การทดสอบยืนยันบน Local:**
+  - รัน `py_compile` และ `node --check` (inline JS ของ `login.html` และ `app.html`) ผ่าน 100%
+  - รัน `.\venv\Scripts\python.exe tests\test_ciam_v2_15.py` และ `.\venv\Scripts\python.exe tests\test_ciam_v2_16.py` ผ่านทุก Assertion (รวม Zero-Secrets Scan และ Regression Check) พร้อมทำความสะอาดข้อมูลทดสอบชั่วคราวเรียบร้อย
 
 ---
 

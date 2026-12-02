@@ -67,8 +67,8 @@ def run_all_tests():
         html_login = r.get_data(as_text=True)
         assert r.status_code == 200
         assert "corporate_fax" in html_login and "security_honey" in html_login
-        assert "idleTimeoutAlert" in html_login and "formRenderTs" in html_login
-        print("[PASS] 1.2 /login renders v2.15.0 Bot Defense & Idle Timeout banner")
+        assert "idleTimeoutAlert" in html_login and "login-challenge" in html_login
+        print("[PASS] 1.2 /login renders v2.16.0 Bot Defense (HMAC Challenge) & Idle Timeout banner")
 
         # Customer portal should NOT be blocked by session idle guard (even if a stale session exists)
         from models import PurchaseOrder
@@ -223,17 +223,19 @@ def run_all_tests():
         # 3. Phase 2: 3-Layer Bot Defense & Dual-Timer Idle Timeout
         # ------------------------------------------------------------------
         client_anon = app.test_client()
-        # Layer 3: Timing Violation (< 400ms after GET /login)
-        client_anon.get("/login")
+        # Layer 3: Timing Violation (< 350ms after GET /api/v1/auth/login-challenge)
+        ch_resp = client_anon.get("/api/v1/auth/login-challenge")
+        assert ch_resp.status_code == 200
+        ch_token = ch_resp.get_json()["challenge_token"]
         r_fast = client_anon.post(
             "/login",
             headers={"X-Forwarded-For": "49.231.185.245"},
-            json={"username": "nobody", "password": "wrong", "form_render_ts": int(time.time() * 1000)},
+            json={"username": "nobody", "password": "wrong", "login_challenge": ch_token},
         )
         assert r_fast.status_code == 400, f"Expected 400 timing guard, got {r_fast.status_code}: {r_fast.data}"
-        print("[PASS] 3.1 Bot Defense Layer 3 rejects rapid submission (< 400ms) with 400")
+        print("[PASS] 3.1 Bot Defense Layer 3 rejects rapid submission (< 350ms) with 400")
 
-        # Layer 2: Honeypot Trap (set render_ts > 1s ago so Layer 3 passes and Layer 2 triggers)
+        # Layer 2: Honeypot Trap (set client_elapsed_ms > 1s so Layer 3 passes and Layer 2 triggers)
         with client_anon.session_transaction() as sess:
             sess["login_render_ts"] = int(time.time() * 1000) - 2000
         r_honey = client_anon.post(
@@ -243,7 +245,7 @@ def run_all_tests():
                 "username": "nobody",
                 "password": "wrong",
                 "corporate_fax": "021112222",
-                "form_render_ts": int(time.time() * 1000) - 2000,
+                "client_elapsed_ms": 2000,
             },
         )
         assert r_honey.status_code == 401

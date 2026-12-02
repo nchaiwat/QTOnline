@@ -121,6 +121,8 @@ from utils_ciam import (
     extract_client_ip,
     extract_ciam_origin_ip,
     spoke_rate_limiter,
+    create_login_challenge,
+    verify_login_challenge,
     validate_password_complexity,
     is_local_password_expired,
     test_ciam_connection,
@@ -409,6 +411,8 @@ def ciam_enterprise_session_guard():
         "/api/p/",
         "/auth/",
         "/api/auth/sso/",
+        "/api/v1/auth/login-challenge",
+        "/api/auth/login-challenge",
         "/api/v1/directory/",
         "/api/directory/",
     )
@@ -560,6 +564,19 @@ def health_check():
         )
 
 
+@app.route("/api/v1/auth/login-challenge", methods=["GET"])
+@app.route("/api/auth/login-challenge", methods=["GET"])
+def get_login_challenge():
+    """
+    Spec F.4 (v2.16.0): Clock-Skew-Proof Server-Signed HMAC Login Challenge.
+    Returns challenge_token = '{server_ts_ms}.{nonce}.{hmac_sha256}' with Cache-Control: no-store.
+    """
+    challenge = create_login_challenge(app.config["SECRET_KEY"])
+    resp = make_response(jsonify(challenge), 200)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.args.get("logout"):
@@ -608,36 +625,42 @@ def login():
             )
             return jsonify({"success": False, "error": "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"}), 401
 
-        # --- Layer 3: Submission Velocity & Timing Guard (< 400ms rejection) ---
+        # --- Layer 3: Clock-Skew-Proof Submission Velocity & Timing Guard (Spec F.4 v2.16.0) ---
         now_ms = int(time.time() * 1000)
+        login_challenge = data.get("login_challenge")
+        client_elapsed_ms = data.get("client_elapsed_ms")
         srv_render_ts = session.get("login_render_ts")
-        client_render_ts = data.get("form_render_ts")
+
         timing_violation = False
         timing_delta_ms = None
+        timing_reason = None
+        timing_mode = "hmac_challenge"
 
-        if srv_render_ts is not None:
+        if login_challenge:
+            ok_ch, timing_delta_ms, timing_reason = verify_login_challenge(
+                str(login_challenge), app.config["SECRET_KEY"]
+            )
+            if not ok_ch:
+                timing_violation = True
+        elif client_elapsed_ms is not None:
+            timing_mode = "monotonic_fallback"
+            try:
+                timing_delta_ms = int(float(client_elapsed_ms))
+                if timing_delta_ms < 350:
+                    timing_violation = True
+                    timing_reason = "TOO_FAST"
+            except (TypeError, ValueError):
+                timing_violation = True
+                timing_reason = "INVALID_ELAPSED"
+        elif srv_render_ts is not None:
+            timing_mode = "server_session_fallback"
             try:
                 timing_delta_ms = now_ms - int(srv_render_ts)
-                if timing_delta_ms < 400:
+                if timing_delta_ms < 350:
                     timing_violation = True
+                    timing_reason = "TOO_FAST"
             except (TypeError, ValueError):
                 pass
-        elif client_render_ts is not None:
-            try:
-                timing_delta_ms = now_ms - int(client_render_ts)
-                if timing_delta_ms < 400:
-                    timing_violation = True
-            except (TypeError, ValueError):
-                timing_violation = True
-
-        if not timing_violation and client_render_ts is not None:
-            try:
-                client_delta = now_ms - int(client_render_ts)
-                if client_delta < -10000:
-                    timing_violation = True
-                    timing_delta_ms = client_delta
-            except (TypeError, ValueError):
-                timing_violation = True
 
         if timing_violation:
             TransactionLog.log(
@@ -645,15 +668,33 @@ def login():
                 action="BOT_TIMING_VIOLATION",
                 status="warning",
                 ip_address=client_ip,
-                message=f"ตรวจพบความเร็วการส่งฟอร์มเข้าสู่ระบบผิดปกติ ({timing_delta_ms} ms) จาก IP '{client_ip}'",
-                details={"ip": client_ip, "delta_ms": timing_delta_ms},
+                message=f"ตรวจพบความเร็วหรืออายุ Challenge การเข้าสู่ระบบผิดปกติ ({timing_reason}, {timing_delta_ms} ms) จาก IP '{client_ip}'",
+                details={
+                    "ip": client_ip,
+                    "delta_ms": timing_delta_ms,
+                    "reason": timing_reason,
+                    "mode": timing_mode,
+                },
                 triggered_by="system:bot_defense",
             )
-            return jsonify({
-                "success": False,
-                "error": "ตรวจพบความเร็วการส่งข้อมูลผิดปกติ กรุณาลองใหม่อีกครั้ง",
-                "detail": "ตรวจพบความเร็วการส่งข้อมูลผิดปกติ",
-            }), 400
+            is_expired_or_bad_sig = timing_reason in ("EXPIRED_CHALLENGE", "INVALID_SIGNATURE")
+            err_text = (
+                "หน้าเข้าสู่ระบบหมดอายุ กรุณากดเข้าสู่ระบบใหม่อีกครั้ง"
+                if is_expired_or_bad_sig
+                else "ตรวจพบความเร็วการส่งข้อมูลผิดปกติ กรุณาลองใหม่อีกครั้ง"
+            )
+            resp = make_response(
+                jsonify({
+                    "success": False,
+                    "error": err_text,
+                    "detail": err_text,
+                    "reason": timing_reason,
+                }),
+                400,
+            )
+            if is_expired_or_bad_sig:
+                resp.headers["X-Challenge-Expired"] = "1"
+            return resp
 
         username = data.get("username", "").strip()
         password = data.get("password", "")
@@ -7144,6 +7185,162 @@ def ai_chat_api():
                 "content": f"⚠️ **เกิดข้อผิดพลาดในการประมวลผลคำถาม:** {escape(str(outer_err))}\n\nกรุณาลองใหม่อีกครั้ง หรือตรวจสอบความพร้อมของระบบฐานข้อมูลครับ"
             }
         }), 200
+
+# =================================================================================
+# [START] Mandatory In-App System Blueprint APIs (CIAM Spec v2.16.0 Section 15.2)
+# =================================================================================
+
+BLUEPRINT_FILES = [
+    ("01-architecture", "01-architecture.md", "01. System Architecture & Infrastructure"),
+    ("02-business-flows", "02-business-flows.md", "02. Core Business Flows & Sequences"),
+    ("03-functions-catalog", "03-functions-catalog.md", "03. Functions & Services Catalog"),
+    ("04-data-and-api", "04-data-and-api.md", "04. Data Model (ER), API & RBAC Matrix"),
+    ("05-decisions-and-gotchas", "05-decisions-and-gotchas.md", "05. Architecture Decisions & Gotchas"),
+]
+BLUEPRINT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs", "blueprint")
+
+
+def _is_blueprint_authorized(user) -> bool:
+    """Allow only Administrator / Super Admin / Auditor roles (Spec 15.2 RBAC Guard)."""
+    role = (getattr(user, "role", "") or "").strip().lower()
+    return role in {"administrator", "super_admin", "admin", "auditor"}
+
+
+def _load_system_blueprint_sections() -> tuple[list[dict], str | None]:
+    """Read fixed allowlist of docs/blueprint/*.md files with metadata."""
+    sections = []
+    latest_mtime = None
+    for sec_id, filename, default_title in BLUEPRINT_FILES:
+        file_path = os.path.join(BLUEPRINT_DIR, filename)
+        content = ""
+        updated_at = None
+        if os.path.isfile(file_path):
+            with open(file_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            mtime = os.path.getmtime(file_path)
+            if latest_mtime is None or mtime > latest_mtime:
+                latest_mtime = mtime
+            updated_dt = ensure_bangkok(datetime.fromtimestamp(mtime, tz=BANGKOK_TZ))
+            updated_at = updated_dt.isoformat() if updated_dt else None
+
+        title = default_title
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("# "):
+                title = stripped[2:].strip() or default_title
+                break
+
+        sections.append({
+            "id": sec_id,
+            "filename": filename,
+            "title": title,
+            "content": content,
+            "line_count": len(content.splitlines()) if content else 0,
+            "has_mermaid": ("```mermaid" in content),
+            "updated_at": updated_at,
+        })
+
+    last_updated_at = None
+    if latest_mtime is not None:
+        last_dt = ensure_bangkok(datetime.fromtimestamp(latest_mtime, tz=BANGKOK_TZ))
+        last_updated_at = last_dt.isoformat() if last_dt else None
+    return sections, last_updated_at
+
+
+@app.route("/api/v1/system/blueprint", methods=["GET"])
+@app.route("/api/system/blueprint", methods=["GET"])
+@login_required
+def get_system_blueprint_api():
+    """
+    Spec 15.2: Admin-Only System Blueprint JSON API with ISO 27001 Audit Logging.
+    """
+    if not _is_blueprint_authorized(current_user):
+        return jsonify({
+            "success": False,
+            "error": "Forbidden: เฉพาะผู้ดูแลระบบ (Administrator / Auditor) เท่านั้น",
+        }), 403
+
+    sections, last_updated_at = _load_system_blueprint_sections()
+    client_ip = extract_client_ip(request)
+    TransactionLog.log(
+        category="system_blueprint",
+        action="VIEW_SYSTEM_BLUEPRINT",
+        status="info",
+        ip_address=client_ip,
+        message=f"ผู้ดูแลระบบ '{current_user.username}' เปิดดูเอกสาร System Blueprint",
+        details={
+            "username": current_user.username,
+            "role": current_user.role,
+            "sections_count": len(sections),
+        },
+        triggered_by=f"user:{current_user.username}",
+    )
+
+    resp = make_response(jsonify({
+        "success": True,
+        "app_code": "qol",
+        "app_name": "QT-Online (Window Asia Quotation On-Line)",
+        "app_version": APP_VERSION,
+        "framework_version": CIAM_FRAMEWORK_VERSION,
+        "last_updated_at": last_updated_at,
+        "sections": sections,
+    }), 200)
+    resp.headers["X-CIAM-Framework-Version"] = CIAM_FRAMEWORK_VERSION
+    return resp
+
+
+@app.route("/api/v1/system/blueprint/export", methods=["GET"])
+@app.route("/api/system/blueprint/export", methods=["GET"])
+@login_required
+def export_system_blueprint_api():
+    """
+    Spec 15.2: Admin-Only combined Markdown export of docs/blueprint/*.md.
+    """
+    if not _is_blueprint_authorized(current_user):
+        return jsonify({
+            "success": False,
+            "error": "Forbidden: เฉพาะผู้ดูแลระบบ (Administrator / Auditor) เท่านั้น",
+        }), 403
+
+    sections, last_updated_at = _load_system_blueprint_sections()
+    now_dt = now_bangkok()
+    date_tag = now_dt.strftime("%Y%m%d")
+    generated_str = now_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    md_parts = [
+        "# QT-Online (QOL) — Enterprise System Blueprint\n",
+        f"- **Application:** QT-Online (Window Asia Quotation On-Line) v{APP_VERSION}\n",
+        f"- **CIAM Standard:** Spoke Enterprise Specification v{CIAM_FRAMEWORK_VERSION}\n",
+        f"- **Exported At:** {generated_str}\n",
+        f"- **Last Source Update:** {last_updated_at or '-'}\n",
+        "- **Security Classification:** Internal / ISO 27001 Zero-Secrets Compliant\n\n---\n\n",
+    ]
+    for idx, sec in enumerate(sections, start=1):
+        md_parts.append(f"<!-- Section {idx}: {sec['filename']} -->\n")
+        md_parts.append((sec["content"] or f"# {sec['title']}\n\n*(No content)*").rstrip() + "\n\n---\n\n")
+
+    combined_md = "".join(md_parts)
+    client_ip = extract_client_ip(request)
+    TransactionLog.log(
+        category="system_blueprint",
+        action="EXPORT_SYSTEM_BLUEPRINT",
+        status="info",
+        ip_address=client_ip,
+        message=f"ผู้ดูแลระบบ '{current_user.username}' ส่งออกเอกสาร System Blueprint (.md)",
+        details={
+            "username": current_user.username,
+            "role": current_user.role,
+            "sections_count": len(sections),
+            "filename": f"QOL_SYSTEM_BLUEPRINT_{date_tag}.md",
+        },
+        triggered_by=f"user:{current_user.username}",
+    )
+
+    resp = Response(combined_md, status=200, mimetype="text/markdown; charset=utf-8")
+    resp.headers["Content-Disposition"] = f'attachment; filename="QOL_SYSTEM_BLUEPRINT_{date_tag}.md"'
+    resp.headers["X-CIAM-Framework-Version"] = CIAM_FRAMEWORK_VERSION
+    return resp
+
 
 # =================================================================================
 # [END] Centralized Identity Management (CIAM), Telegram, SAP & AI Settings APIs

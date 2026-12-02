@@ -437,18 +437,18 @@
                     </div>
                 </div>
 
-                <form id="loginForm" autocomplete="off">
+                <form id="loginForm">
                     <div class="form-group">
-                        <label class="label">Username</label>
+                        <label class="label" for="username">Username</label>
                         <div class="input-wrapper">
                             <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="input-icon"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
                             <input type="text" class="input-field" id="username" name="username" placeholder="Employee ID / Name"
-                                value="{{ username }}" required autofocus autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+                                value="{{ username }}" required autofocus autocomplete="username" autocorrect="off" autocapitalize="off" spellcheck="false">
                         </div>
                     </div>
 
                     <div class="form-group">
-                        <label class="label">Password</label>
+                        <label class="label" for="password">Password</label>
                         <div class="input-wrapper">
                             <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="input-icon"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
                             <input type="password" class="input-field" id="password" name="password" placeholder="••••••••" required autocomplete="current-password">
@@ -462,9 +462,9 @@
                     <!-- Spec F.3: Invisible Anti-Bot Honeypot Decoy Fields -->
                     <div style="position: absolute; left: -9999px; top: 0; opacity: 0; height: 0; width: 0; overflow: hidden; pointer-events: none; user-select: none;" aria-hidden="true" tabindex="-1">
                         <label for="corporate_fax">Corporate Fax</label>
-                        <input type="text" id="corporate_fax" name="corporate_fax" tabindex="-1" autocomplete="new-password">
+                        <input type="text" id="corporate_fax" name="corporate_fax" tabindex="-1" autocomplete="off">
                         <label for="security_honey">Security Code</label>
-                        <input type="text" id="security_honey" name="security_honey" tabindex="-1" autocomplete="new-password">
+                        <input type="text" id="security_honey" name="security_honey" tabindex="-1" autocomplete="off">
                     </div>
 
                     <button type="submit" class="login-btn" id="loginBtn">
@@ -553,8 +553,23 @@
             });
         }
 
-        // Spec F.4: Form render timestamp for Submission Velocity & Timing Guard
-        const formRenderTs = Date.now();
+        // Spec F.4 (v2.16.0): Clock-Skew-Proof Server-Signed HMAC Login Challenge + Monotonic Fallback
+        let loginChallengeToken = null;
+        const mountPerfMs = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+            ? performance.now()
+            : 0;
+
+        async function loadLoginChallenge() {
+            try {
+                const res = await fetch('/api/v1/auth/login-challenge', { cache: 'no-store' });
+                if (res.ok) {
+                    const data = await res.json();
+                    loginChallengeToken = data.challenge_token || null;
+                }
+            } catch (e) {
+                console.warn('Login challenge fetch notice:', e);
+            }
+        }
 
         // Login Submit
         document.getElementById('loginForm').addEventListener('submit', async (e) => {
@@ -571,6 +586,9 @@
             const password = document.getElementById('password').value;
             const corporateFax = document.getElementById('corporate_fax')?.value || '';
             const securityHoney = document.getElementById('security_honey')?.value || '';
+            const clientElapsedMs = (mountPerfMs && typeof performance !== 'undefined' && typeof performance.now === 'function')
+                ? Math.max(0, Math.round(performance.now() - mountPerfMs))
+                : undefined;
 
             try {
                 const res = await fetch('/login', {
@@ -581,7 +599,8 @@
                         password,
                         corporate_fax: corporateFax || undefined,
                         security_honey: securityHoney || undefined,
-                        form_render_ts: formRenderTs
+                        login_challenge: loginChallengeToken || undefined,
+                        client_elapsed_ms: loginChallengeToken ? undefined : clientElapsedMs
                     })
                 });
 
@@ -607,6 +626,9 @@
                         window.location.href = '/';
                     }
                 } else {
+                    if (!res.ok && res.headers.get('X-Challenge-Expired') === '1') {
+                        await loadLoginChallenge();
+                    }
                     let errMsg = (data && (data.error || data.detail)) ? (data.error || data.detail) : 'Login failed';
                     alert.textContent = errMsg;
                     alert.style.display = 'block';
@@ -717,8 +739,11 @@
             }
         }
 
-        // Initialize SSO configuration on load
-        window.addEventListener('DOMContentLoaded', initSsoConfig);
+        // Initialize SSO configuration & Login Challenge on load
+        window.addEventListener('DOMContentLoaded', () => {
+            initSsoConfig();
+            loadLoginChallenge();
+        });
     </script>
 
 </body>

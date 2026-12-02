@@ -137,6 +137,112 @@
             color: #1e40af;
         }
 
+        /* System Blueprint Markdown & Mermaid Reader (CIAM v2.16.0) */
+        .blueprint-markdown-content {
+            color: #1f2937;
+            font-size: 0.875rem;
+            line-height: 1.7;
+            word-break: break-word;
+        }
+        .blueprint-markdown-content h1 {
+            font-size: 1.35rem;
+            font-weight: 700;
+            color: #0f172a;
+            border-bottom: 2px solid #e2e8f0;
+            padding-bottom: 0.5rem;
+            margin-bottom: 1rem;
+        }
+        .blueprint-markdown-content h2 {
+            font-size: 1.1rem;
+            font-weight: 700;
+            color: #1e3a8a;
+            margin-top: 1.5rem;
+            margin-bottom: 0.65rem;
+        }
+        .blueprint-markdown-content h3 {
+            font-size: 0.975rem;
+            font-weight: 600;
+            color: #334155;
+            margin-top: 1.1rem;
+            margin-bottom: 0.45rem;
+        }
+        .blueprint-markdown-content p {
+            margin-bottom: 0.75rem;
+        }
+        .blueprint-markdown-content ul {
+            list-style-type: disc;
+            margin-left: 1.5rem;
+            margin-bottom: 0.85rem;
+        }
+        .blueprint-markdown-content ol {
+            list-style-type: decimal;
+            margin-left: 1.5rem;
+            margin-bottom: 0.85rem;
+        }
+        .blueprint-markdown-content table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 1rem 0;
+            font-size: 0.8125rem;
+            border: 1px solid #e2e8f0;
+        }
+        .blueprint-markdown-content th {
+            background-color: #f8fafc;
+            color: #1e293b;
+            font-weight: 600;
+            padding: 0.6rem 0.75rem;
+            text-align: left;
+            border-bottom: 2px solid #cbd5e1;
+        }
+        .blueprint-markdown-content td {
+            padding: 0.55rem 0.75rem;
+            border-bottom: 1px solid #f1f5f9;
+            vertical-align: top;
+        }
+        .blueprint-markdown-content code {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            background-color: #f1f5f9;
+            color: #4338ca;
+            padding: 0.15rem 0.35rem;
+            border-radius: 0.25rem;
+            font-size: 0.78rem;
+        }
+        .blueprint-markdown-content pre {
+            background-color: #0f172a;
+            color: #e2e8f0;
+            padding: 0.9rem 1rem;
+            border-radius: 0.5rem;
+            overflow-x: auto;
+            margin: 0.85rem 0;
+        }
+        .blueprint-markdown-content pre code {
+            background: transparent;
+            color: inherit;
+            padding: 0;
+        }
+        .blueprint-markdown-content blockquote {
+            border-left: 4px solid #2563eb;
+            background: #eff6ff;
+            padding: 0.65rem 1rem;
+            margin: 0.85rem 0;
+            border-radius: 0 0.5rem 0.5rem 0;
+            color: #1e3a8a;
+        }
+        .blueprint-mermaid-box {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 0.75rem;
+            padding: 1rem;
+            margin: 1rem 0;
+            overflow-x: auto;
+        }
+        .blueprint-search-mark {
+            background-color: #fef08a;
+            color: #713f12;
+            padding: 0 2px;
+            border-radius: 2px;
+        }
+
         /* 5. Style for new Top Nav */
         .top-nav-link {
             display: flex;
@@ -2295,6 +2401,11 @@
                             <i data-lucide="clipboard-list" class="w-4 h-4 mr-2"></i>
                             Audit & Activity Logs
                         </button>
+                        <button id="tab-btn-blueprint" onclick="switchSettingsTab('blueprint')"
+                            class="settings-tab-btn flex items-center py-3 px-5 border-b-2 font-medium text-sm transition-colors border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 whitespace-nowrap">
+                            <i data-lucide="book-open-check" class="w-4 h-4 mr-2"></i>
+                            System Blueprint (Admin)
+                        </button>
                     </div>
 
                     <!-- TAB 1: CIAM Integration Settings -->
@@ -2303,7 +2414,7 @@
                         <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-200">
                             <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between border-b pb-4 mb-6 gap-3">
                                 <div>
-                                    <h4 class="text-lg font-semibold text-gray-800">Central Identity Management (CIAM Spoke v2.15.0)</h4>
+                                    <h4 class="text-lg font-semibold text-gray-800">Central Identity Management (CIAM Spoke v2.16.0)</h4>
                                     <p class="text-sm text-gray-500">OIDC Single Sign-On (SSO), Directory Sync, Session Timeout & Security Credentials</p>
                                 </div>
                                 <div class="flex items-center space-x-3">
@@ -2892,6 +3003,72 @@
                                     </button>
                                 </div>
                             </form>
+                        </div>
+                    </div>
+
+                    <!-- TAB 6: System Blueprint (Admin-Only Docs-as-Code Viewer, CIAM v2.16.0) -->
+                    <div id="settings-tab-content-blueprint" class="settings-tab-pane hidden space-y-6">
+                        <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-200">
+                            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b pb-4 mb-5">
+                                <div>
+                                    <div class="flex items-center flex-wrap gap-2">
+                                        <h4 class="text-lg font-semibold text-gray-800 flex items-center">
+                                            <i data-lucide="book-open-check" class="w-5 h-5 mr-2 text-blue-600"></i>
+                                            System Blueprint (ISO 27001 Docs-as-Code)
+                                        </h4>
+                                        <span id="blueprint-version-badge" class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-100 text-blue-800">
+                                            CIAM v2.16.0
+                                        </span>
+                                    </div>
+                                    <p class="text-xs text-gray-500 mt-1">
+                                        เอกสารพิมพ์เขียวระบบจาก <code>docs/blueprint/*.md</code> (Zero-Secrets) &bull;
+                                        อัปเดตล่าสุด: <span id="blueprint-last-updated" class="font-medium text-gray-700">-</span>
+                                    </p>
+                                </div>
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <div class="relative">
+                                        <i data-lucide="search" class="w-4 h-4 text-gray-400 absolute left-3 top-2.5"></i>
+                                        <input type="text" id="blueprint-search-input" oninput="filterBlueprintSections(this.value)"
+                                            placeholder="ค้นหาในพิมพ์เขียว..."
+                                            class="pl-9 pr-3 py-1.5 w-52 sm:w-64 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                                    </div>
+                                    <button type="button" onclick="loadSystemBlueprint(true)"
+                                        class="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-sm font-medium flex items-center transition-colors">
+                                        <i data-lucide="refresh-cw" class="w-4 h-4 mr-1.5"></i> รีเฟรช
+                                    </button>
+                                    <button type="button" onclick="exportSystemBlueprint()"
+                                        class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium flex items-center transition-colors">
+                                        <i data-lucide="download" class="w-4 h-4 mr-1.5"></i> Export .md
+                                    </button>
+                                    <button type="button" onclick="printSystemBlueprint()"
+                                        class="px-3 py-1.5 bg-slate-700 hover:bg-slate-800 text-white rounded-lg text-sm font-medium flex items-center transition-colors">
+                                        <i data-lucide="printer" class="w-4 h-4 mr-1.5"></i> พิมพ์ / Save PDF
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                                <!-- Left Sidebar: Table of Contents (5 Standard Files) -->
+                                <div class="lg:col-span-4 xl:col-span-3 space-y-2">
+                                    <div class="text-xs font-semibold uppercase tracking-wider text-gray-500 px-2 mb-2">
+                                        สารบัญเอกสารพิมพ์เขียว (5 หมวด)
+                                    </div>
+                                    <div id="blueprint-toc-list" class="space-y-1.5">
+                                        <div class="text-sm text-gray-400 p-3 border border-dashed rounded-lg">กำลังโหลดสารบัญ...</div>
+                                    </div>
+                                </div>
+
+                                <!-- Right Pane: Markdown & Mermaid Viewer -->
+                                <div class="lg:col-span-8 xl:col-span-9">
+                                    <div id="blueprint-section-meta" class="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-t-lg px-4 py-2.5 text-xs text-slate-600">
+                                        <span id="blueprint-active-filename" class="font-mono font-semibold text-slate-800">-</span>
+                                        <span id="blueprint-active-stats">-</span>
+                                    </div>
+                                    <div id="blueprint-content-viewer" class="blueprint-markdown-content bg-white border border-t-0 border-slate-200 rounded-b-lg p-6 min-h-[420px] overflow-x-auto">
+                                        <div class="text-sm text-gray-400">กรุณาเลือกหมวดเอกสารจากสารบัญด้านซ้าย</div>
+                                    </div>
+                                </div>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -9289,7 +9466,7 @@
         let loginLogsData = [];
 
         function switchSettingsTab(tabName) {
-            const tabs = ['config', 'telegram', 'sap', 'ai', 'logs'];
+            const tabs = ['config', 'telegram', 'sap', 'ai', 'logs', 'blueprint'];
             tabs.forEach(t => {
                 const btn = document.getElementById(`tab-btn-${t}`);
                 const pane = document.getElementById(`settings-tab-content-${t}`);
@@ -9316,6 +9493,8 @@
                 loadAiSettings();
             } else if (tabName === 'logs') {
                 loadUnifiedLogs();
+            } else if (tabName === 'blueprint') {
+                loadSystemBlueprint();
             }
 
             if (window.lucide) lucide.createIcons();
@@ -12838,6 +13017,374 @@
                     if (warnModal) warnModal.classList.add('hidden');
                 }
             }, 1000);
+        }
+
+        // =========================================================================
+        // SYSTEM BLUEPRINT VIEWER (CIAM v2.16.0 Section 15 - Admin Only & Lazy Mermaid)
+        // =========================================================================
+        const blueprintState = {
+            sections: [],
+            activeId: null,
+            searchQuery: '',
+            meta: null,
+            mermaidPromise: null,
+        };
+
+        function ensureMermaidLoaded() {
+            if (window.mermaid && typeof window.mermaid.run === 'function') {
+                return Promise.resolve(window.mermaid);
+            }
+            if (blueprintState.mermaidPromise) {
+                return blueprintState.mermaidPromise;
+            }
+            blueprintState.mermaidPromise = new Promise((resolve) => {
+                const script = document.createElement('script');
+                script.src = 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js';
+                script.async = true;
+                script.onload = () => {
+                    try {
+                        if (window.mermaid) {
+                            window.mermaid.initialize({
+                                startOnLoad: false,
+                                theme: 'default',
+                                securityLevel: 'strict',
+                            });
+                        }
+                    } catch (e) {
+                        console.warn('Mermaid init warning:', e);
+                    }
+                    resolve(window.mermaid || null);
+                };
+                script.onerror = () => {
+                    console.warn('Mermaid CDN unavailable; falling back to source blocks.');
+                    resolve(null);
+                };
+                document.head.appendChild(script);
+            });
+            return blueprintState.mermaidPromise;
+        }
+
+        async function loadSystemBlueprint(forceRefresh = false) {
+            const viewer = document.getElementById('blueprint-content-viewer');
+            const tocEl = document.getElementById('blueprint-toc-list');
+            if (!currentUser || !['Administrator', 'Super Admin', 'Admin', 'Auditor'].includes(currentUser.role)) {
+                if (viewer) {
+                    viewer.innerHTML = '<div class="p-4 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">Forbidden: เฉพาะผู้ดูแลระบบ (Administrator / Auditor) เท่านั้น</div>';
+                }
+                return;
+            }
+
+            if (!forceRefresh && blueprintState.sections.length > 0) {
+                renderBlueprintToc();
+                await renderBlueprintSection(blueprintState.activeId || blueprintState.sections[0].id);
+                return;
+            }
+
+            if (viewer) {
+                viewer.innerHTML = '<div class="text-sm text-gray-500 py-8 text-center">กำลังโหลดเอกสารพิมพ์เขียวระบบ...</div>';
+            }
+
+            try {
+                const res = await fetchApi(`/api/v1/system/blueprint?_t=${Date.now()}`);
+                blueprintState.sections = Array.isArray(res.sections) ? res.sections : [];
+                blueprintState.meta = {
+                    appName: res.app_name || 'QT-Online',
+                    appVersion: res.app_version || '',
+                    frameworkVersion: res.framework_version || '2.16.0',
+                    lastUpdatedAt: res.last_updated_at || '-',
+                };
+
+                const badge = document.getElementById('blueprint-version-badge');
+                if (badge) badge.textContent = `v${blueprintState.meta.appVersion} • CIAM v${blueprintState.meta.frameworkVersion}`;
+                const updatedEl = document.getElementById('blueprint-last-updated');
+                if (updatedEl) {
+                    updatedEl.textContent = blueprintState.meta.lastUpdatedAt && blueprintState.meta.lastUpdatedAt !== '-'
+                        ? new Date(blueprintState.meta.lastUpdatedAt).toLocaleString('th-TH')
+                        : '-';
+                }
+
+                if (blueprintState.sections.length > 0) {
+                    const hasActive = blueprintState.sections.some(s => s.id === blueprintState.activeId);
+                    if (!hasActive) blueprintState.activeId = blueprintState.sections[0].id;
+                    renderBlueprintToc();
+                    await renderBlueprintSection(blueprintState.activeId);
+                } else {
+                    if (tocEl) tocEl.innerHTML = '<div class="text-sm text-gray-400 p-3">ไม่พบเอกสารพิมพ์เขียว</div>';
+                    if (viewer) viewer.innerHTML = '<div class="text-sm text-gray-400">ไม่พบไฟล์ใน docs/blueprint/</div>';
+                }
+            } catch (err) {
+                if (viewer) {
+                    viewer.innerHTML = `<div class="p-4 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">${escapeHtml(err.message || 'ไม่สามารถโหลด System Blueprint ได้')}</div>`;
+                }
+            }
+        }
+
+        function countBlueprintMatches(text, query) {
+            if (!query || !text) return 0;
+            const lowText = text.toLowerCase();
+            const lowQ = query.toLowerCase();
+            let count = 0;
+            let idx = lowText.indexOf(lowQ);
+            while (idx !== -1) {
+                count += 1;
+                idx = lowText.indexOf(lowQ, idx + lowQ.length);
+            }
+            return count;
+        }
+
+        function renderBlueprintToc() {
+            const tocEl = document.getElementById('blueprint-toc-list');
+            if (!tocEl) return;
+            const q = (blueprintState.searchQuery || '').trim();
+            const htmlParts = [];
+
+            blueprintState.sections.forEach(sec => {
+                const isActive = sec.id === blueprintState.activeId;
+                const matchCount = q ? countBlueprintMatches(`${sec.title}\n${sec.content}`, q) : 0;
+                const dimmed = (q && matchCount === 0) ? 'opacity-50' : '';
+                const activeCls = isActive
+                    ? 'bg-blue-50 border-blue-500 text-blue-900 shadow-xs'
+                    : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50';
+
+                htmlParts.push(`
+                    <button type="button" onclick="renderBlueprintSection('${escapeHtml(sec.id)}')"
+                        class="w-full text-left p-3 rounded-lg border transition-all ${activeCls} ${dimmed}">
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="text-xs font-mono text-gray-500">${escapeHtml(sec.filename)}</span>
+                            <div class="flex items-center gap-1">
+                                ${sec.has_mermaid ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-semibold">Mermaid</span>' : ''}
+                                ${q && matchCount > 0 ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">${matchCount}</span>` : ''}
+                            </div>
+                        </div>
+                        <div class="text-sm font-semibold mt-1 leading-snug">${escapeHtml(sec.title)}</div>
+                        <div class="text-[11px] text-gray-400 mt-1">${sec.line_count || 0} บรรทัด</div>
+                    </button>
+                `);
+            });
+
+            tocEl.innerHTML = htmlParts.join('');
+        }
+
+        function markdownToBlueprintHtml(markdownText) {
+            let html = '';
+            if (window.marked && typeof window.marked.parse === 'function') {
+                try {
+                    html = window.marked.parse(markdownText || '', { breaks: true, gfm: true });
+                } catch (e) {
+                    console.warn('Blueprint marked.parse fallback:', e);
+                }
+            }
+            if (!html) {
+                html = `<pre><code>${escapeHtml(markdownText || '')}</code></pre>`;
+            }
+            const wrapper = document.createElement('div');
+            wrapper.innerHTML = html;
+
+            // Convert ```mermaid code fences into Mermaid containers safely
+            const mermaidBlocks = wrapper.querySelectorAll('pre > code.language-mermaid, pre > code.lang-mermaid');
+            mermaidBlocks.forEach(codeEl => {
+                const preEl = codeEl.parentElement;
+                const box = document.createElement('div');
+                box.className = 'blueprint-mermaid-box';
+                const mermaidDiv = document.createElement('div');
+                mermaidDiv.className = 'mermaid';
+                mermaidDiv.textContent = codeEl.textContent || '';
+                box.appendChild(mermaidDiv);
+                preEl.replaceWith(box);
+            });
+
+            return wrapper.innerHTML;
+        }
+
+        function highlightBlueprintTextNodes(rootEl, query) {
+            const q = (query || '').trim();
+            if (!q || !rootEl) return;
+            const lowQ = q.toLowerCase();
+            const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT, null);
+            const textNodes = [];
+            let node;
+            while ((node = walker.nextNode())) {
+                if (!node.nodeValue || !node.nodeValue.trim()) continue;
+                const parentEl = node.parentElement;
+                if (parentEl && parentEl.closest('.blueprint-mermaid-box, svg, script, style')) continue;
+                if (node.nodeValue.toLowerCase().includes(lowQ)) {
+                    textNodes.push(node);
+                }
+            }
+
+            textNodes.forEach(tNode => {
+                const text = tNode.nodeValue;
+                const lower = text.toLowerCase();
+                const frag = document.createDocumentFragment();
+                let cursor = 0;
+                let idx = lower.indexOf(lowQ, cursor);
+                while (idx !== -1) {
+                    if (idx > cursor) {
+                        frag.appendChild(document.createTextNode(text.slice(cursor, idx)));
+                    }
+                    const mark = document.createElement('mark');
+                    mark.className = 'blueprint-search-mark';
+                    mark.textContent = text.slice(idx, idx + q.length);
+                    frag.appendChild(mark);
+                    cursor = idx + q.length;
+                    idx = lower.indexOf(lowQ, cursor);
+                }
+                if (cursor < text.length) {
+                    frag.appendChild(document.createTextNode(text.slice(cursor)));
+                }
+                tNode.parentNode.replaceChild(frag, tNode);
+            });
+        }
+
+        async function renderBlueprintSection(sectionId) {
+            const sec = blueprintState.sections.find(s => s.id === sectionId) || blueprintState.sections[0];
+            if (!sec) return;
+
+            blueprintState.activeId = sec.id;
+            renderBlueprintToc();
+
+            const fileLabel = document.getElementById('blueprint-active-filename');
+            const statsLabel = document.getElementById('blueprint-active-stats');
+            const viewer = document.getElementById('blueprint-content-viewer');
+
+            if (fileLabel) fileLabel.textContent = `docs/blueprint/${sec.filename}`;
+            if (statsLabel) {
+                const updText = sec.updated_at ? new Date(sec.updated_at).toLocaleString('th-TH') : '-';
+                statsLabel.textContent = `${sec.line_count || 0} บรรทัด • แก้ไขล่าสุด: ${updText}`;
+            }
+            if (!viewer) return;
+
+            viewer.innerHTML = markdownToBlueprintHtml(sec.content);
+            if (blueprintState.searchQuery) {
+                highlightBlueprintTextNodes(viewer, blueprintState.searchQuery);
+            }
+
+            const mermaidNodes = viewer.querySelectorAll('.mermaid');
+            if (mermaidNodes.length > 0) {
+                const mermaidApi = await ensureMermaidLoaded();
+                if (mermaidApi && typeof mermaidApi.run === 'function') {
+                    try {
+                        await mermaidApi.run({ nodes: mermaidNodes });
+                    } catch (mErr) {
+                        console.warn('Mermaid render notice:', mErr);
+                    }
+                }
+            }
+        }
+
+        function filterBlueprintSections(query) {
+            blueprintState.searchQuery = query || '';
+            renderBlueprintToc();
+            const q = blueprintState.searchQuery.trim();
+            if (q && blueprintState.sections.length > 0) {
+                const activeSec = blueprintState.sections.find(s => s.id === blueprintState.activeId);
+                const activeHits = activeSec ? countBlueprintMatches(`${activeSec.title}\n${activeSec.content}`, q) : 0;
+                if (activeHits === 0) {
+                    const firstMatch = blueprintState.sections.find(s => countBlueprintMatches(`${s.title}\n${s.content}`, q) > 0);
+                    if (firstMatch) {
+                        renderBlueprintSection(firstMatch.id);
+                        return;
+                    }
+                }
+            }
+            if (blueprintState.activeId) {
+                renderBlueprintSection(blueprintState.activeId);
+            }
+        }
+
+        function exportSystemBlueprint() {
+            if (!currentUser || !['Administrator', 'Super Admin', 'Admin', 'Auditor'].includes(currentUser.role)) {
+                showToast('Forbidden: เฉพาะผู้ดูแลระบบเท่านั้น', 'error');
+                return;
+            }
+            window.location.href = `${getBaseUrl()}/api/v1/system/blueprint/export`;
+        }
+
+        async function printSystemBlueprint() {
+            if (!blueprintState.sections.length) {
+                await loadSystemBlueprint(false);
+            }
+            if (!blueprintState.sections.length) {
+                showToast('ไม่พบเอกสารสำหรับพิมพ์', 'warning');
+                return;
+            }
+
+            const printWin = window.open('', '_blank', 'width=1024,height=780');
+            if (!printWin) {
+                showToast('เบราว์เซอร์บล็อกหน้าต่างป๊อปอัป กรุณาอนุญาต Pop-up เพื่อพิมพ์ PDF', 'warning');
+                return;
+            }
+
+            const bodyParts = [];
+            blueprintState.sections.forEach(sec => {
+                bodyParts.push(`<section class="bp-section">${markdownToBlueprintHtml(sec.content)}</section>`);
+            });
+
+            const meta = blueprintState.meta || {};
+            const container = document.createElement('div');
+            container.innerHTML = bodyParts.join('<hr class="bp-divider">');
+
+            const mermaidNodes = container.querySelectorAll('.mermaid');
+            if (mermaidNodes.length > 0) {
+                const mermaidApi = await ensureMermaidLoaded();
+                if (mermaidApi && typeof mermaidApi.run === 'function') {
+                    // Temporarily mount offscreen so Mermaid calculates SVG bounding boxes accurately
+                    const offscreen = document.createElement('div');
+                    offscreen.style.cssText = 'position:fixed;left:-99999px;top:0;width:960px;visibility:hidden;';
+                    offscreen.appendChild(container);
+                    document.body.appendChild(offscreen);
+                    try {
+                        await mermaidApi.run({ nodes: container.querySelectorAll('.mermaid') });
+                    } catch (e) {
+                        console.warn('Print mermaid render notice:', e);
+                    } finally {
+                        document.body.removeChild(offscreen);
+                    }
+                }
+            }
+
+            const htmlDoc = `<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<title>QT-Online System Blueprint (ISO 27001)</title>
+<style>
+  body { font-family: 'Inter', 'Sarabun', Arial, sans-serif; color: #0f172a; margin: 28px 36px; line-height: 1.65; font-size: 13px; }
+  .bp-header { border-bottom: 2px solid #1e40af; padding-bottom: 12px; margin-bottom: 24px; }
+  .bp-header h1 { margin: 0 0 4px 0; font-size: 20px; color: #1e3a8a; }
+  .bp-header p { margin: 0; font-size: 12px; color: #475569; }
+  .bp-section { page-break-after: always; }
+  .bp-section:last-child { page-break-after: auto; }
+  .bp-divider { border: 0; border-top: 1px dashed #cbd5e1; margin: 24px 0; }
+  h1 { font-size: 18px; color: #0f172a; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; }
+  h2 { font-size: 15px; color: #1e3a8a; margin-top: 18px; }
+  h3 { font-size: 13.5px; color: #334155; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 11.5px; }
+  th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #f1f5f9; }
+  code { font-family: monospace; background: #f1f5f9; padding: 1px 4px; border-radius: 3px; font-size: 11.5px; }
+  pre { background: #f8fafc; border: 1px solid #e2e8f0; padding: 10px; border-radius: 6px; white-space: pre-wrap; }
+  blockquote { border-left: 3px solid #2563eb; background: #eff6ff; padding: 6px 12px; margin: 8px 0; }
+  .blueprint-mermaid-box { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; margin: 12px 0; text-align: center; }
+  .blueprint-mermaid-box svg { max-width: 100%; height: auto; }
+</style>
+</head>
+<body>
+  <div class="bp-header">
+    <h1>QT-Online (QOL) — Enterprise System Blueprint</h1>
+    <p>App v${escapeHtml(meta.appVersion || '1.7.4')} | CIAM Spoke Standard v${escapeHtml(meta.frameworkVersion || '2.16.0')} | ISO 27001 Zero-Secrets Compliant | Printed: ${escapeHtml(new Date().toLocaleString('th-TH'))}</p>
+  </div>
+  ${container.innerHTML}
+</body>
+</html>`;
+
+            printWin.document.open();
+            printWin.document.write(htmlDoc);
+            printWin.document.close();
+            setTimeout(() => {
+                printWin.focus();
+                printWin.print();
+            }, 400);
         }
     </script>
     <div style="position: fixed; bottom: 5px; right: 5px; font-size: 10px; color: #ccc; pointer-events: none;">v1.4

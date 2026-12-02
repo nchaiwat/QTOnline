@@ -1,8 +1,9 @@
 """
 utils_ciam.py - Enterprise Central IAM (CIAM) Integration Utility
-Compliant with Window Asia CIAM Spoke Specification v2.15.0
+Compliant with Window Asia CIAM Spoke Specification v2.16.0
 (OIDC, PKCE RFC 7636, RS256 JWKS, RFC 9700 Seamless SSO, Two-Way Directory Sync,
- 3-Layer Bot Defense, Local 90-Day Password Policy, Configurable Idle Session Timeout)
+ 3-Layer Bot Defense with Clock-Skew-Proof HMAC Login Challenge,
+ Local 90-Day Password Policy, Configurable Idle Session Timeout)
 """
 
 import os
@@ -10,6 +11,7 @@ import re
 import sys
 import json
 import time
+import hmac
 import base64
 import hashlib
 import secrets
@@ -25,8 +27,10 @@ from extensions import db, bcrypt
 from models import SystemSetting, TransactionLog, User, CiamSetting
 from utils import now_bangkok, ensure_bangkok
 
-# --- Enterprise CIAM v2.15.0 Constants ---
-CIAM_FRAMEWORK_VERSION = "2.15.0"
+# --- Enterprise CIAM v2.16.0 Constants ---
+CIAM_FRAMEWORK_VERSION = "2.16.0"
+LOGIN_CHALLENGE_MIN_ELAPSED_MS = 350
+LOGIN_CHALLENGE_MAX_AGE_MS = 24 * 3600 * 1000
 LOCAL_PASSWORD_EXPIRY_DAYS = 90
 PROTECTED_ADMIN_ACCOUNTS = {"admin", "superadmin", "administrator", "emergency_admin", "local_admin"}
 CORPORATE_RATE_LIMIT_WHITELIST = {
@@ -124,6 +128,56 @@ class SpokeRateLimiter:
 
 
 spoke_rate_limiter = SpokeRateLimiter(limit=10, window=60)
+
+
+# --- Layer 3 Bot Defense: Clock-Skew-Proof HMAC Login Challenge (Spec F.4 / v2.16.0) ---
+def create_login_challenge(secret_key: str) -> dict:
+    """Issue a server-signed HMAC-SHA256 login timing challenge token."""
+    ts_ms = int(time.time() * 1000)
+    nonce = secrets.token_hex(8)
+    key_bytes = str(secret_key or "").encode("utf-8")
+    sig = hmac.new(key_bytes, f"{ts_ms}.{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return {
+        "challenge_token": f"{ts_ms}.{nonce}.{sig}",
+        "server_ts_ms": ts_ms,
+        "min_elapsed_ms": LOGIN_CHALLENGE_MIN_ELAPSED_MS,
+    }
+
+
+def verify_login_challenge(
+    token: str,
+    secret_key: str,
+    min_elapsed_ms: int = LOGIN_CHALLENGE_MIN_ELAPSED_MS,
+    max_age_ms: int = LOGIN_CHALLENGE_MAX_AGE_MS,
+) -> tuple[bool, int | None, str]:
+    """
+    Verify server-signed login challenge purely using server clock delta.
+    Returns (is_valid, delta_ms, reason_code).
+    """
+    parts = (token or "").strip().split(".")
+    if len(parts) != 3:
+        return False, None, "INVALID_SIGNATURE"
+
+    ts_str, nonce, sig = parts
+    if not ts_str or not nonce or not sig:
+        return False, None, "INVALID_SIGNATURE"
+
+    try:
+        issued_ts_ms = int(ts_str)
+    except (TypeError, ValueError):
+        return False, None, "INVALID_SIGNATURE"
+
+    key_bytes = str(secret_key or "").encode("utf-8")
+    expected = hmac.new(key_bytes, f"{ts_str}.{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return False, None, "INVALID_SIGNATURE"
+
+    delta_ms = int(time.time() * 1000) - issued_ts_ms
+    if delta_ms < min_elapsed_ms:
+        return False, delta_ms, "TOO_FAST"
+    if delta_ms > max_age_ms:
+        return False, delta_ms, "EXPIRED_CHALLENGE"
+    return True, delta_ms, "OK"
 
 
 # --- Spec G: Enterprise Local Password Policy & 90-Day Rotation ---
@@ -300,7 +354,7 @@ def test_ciam_connection() -> dict:
     
     start_time = time.time()
     try:
-        req = urllib.request.Request(openid_url, headers={"User-Agent": "QT-Online-Spoke/1.7.4"})
+        req = urllib.request.Request(openid_url, headers={"User-Agent": f"QT-Online-Spoke/{CIAM_FRAMEWORK_VERSION}"})
         with urllib.request.urlopen(req, timeout=3.5) as response:
             latency_ms = int((time.time() - start_time) * 1000)
             if response.status == 200:
@@ -311,7 +365,7 @@ def test_ciam_connection() -> dict:
                 keys_found = 0
                 key_id = "-"
                 try:
-                    jwks_req = urllib.request.Request(jwks_uri, headers={"User-Agent": "QT-Online-Spoke/1.7.4"})
+                    jwks_req = urllib.request.Request(jwks_uri, headers={"User-Agent": f"QT-Online-Spoke/{CIAM_FRAMEWORK_VERSION}"})
                     with urllib.request.urlopen(jwks_req, timeout=3.0) as jwks_resp:
                         if jwks_resp.status == 200:
                             jwks_doc = json.loads(jwks_resp.read().decode('utf-8'))
@@ -391,7 +445,7 @@ def verify_rs256_jwt(id_token: str, base_url: str, expected_aud: str) -> dict:
 
         kid = header.get("kid")
         jwks_url = f"{base_url}/.well-known/jwks.json"
-        req = urllib.request.Request(jwks_url, headers={"User-Agent": "QT-Online-Spoke/2.15.0"})
+        req = urllib.request.Request(jwks_url, headers={"User-Agent": f"QT-Online-Spoke/{CIAM_FRAMEWORK_VERSION}"})
         with urllib.request.urlopen(req, timeout=3.0) as resp:
             jwks_doc = json.loads(resp.read().decode('utf-8'))
 
@@ -449,7 +503,7 @@ def exchange_oauth_code(code: str, redirect_uri: str, code_verifier: str = None)
         headers={
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",
-            "User-Agent": "QT-Online-Spoke/1.7.4",
+            "User-Agent": f"QT-Online-Spoke/{CIAM_FRAMEWORK_VERSION}",
         },
         method="POST"
     )
@@ -469,7 +523,7 @@ def exchange_oauth_code(code: str, redirect_uri: str, code_verifier: str = None)
                     headers={
                         "Content-Type": "application/json",
                         "Accept": "application/json",
-                        "User-Agent": "QT-Online-Spoke/1.7.4",
+                        "User-Agent": f"QT-Online-Spoke/{CIAM_FRAMEWORK_VERSION}",
                     },
                     method="POST"
                 )
@@ -561,7 +615,7 @@ def authenticate_ad_gateway(username: str, password: str) -> bool:
                 headers={
                     "Content-Type": "application/json",
                     "Accept": "application/json",
-                    "User-Agent": "QT-Online-Spoke/1.7.4",
+                    "User-Agent": f"QT-Online-Spoke/{CIAM_FRAMEWORK_VERSION}",
                 },
                 method="POST"
             )

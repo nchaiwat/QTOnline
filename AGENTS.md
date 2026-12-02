@@ -20,6 +20,17 @@
    - แจ้งว่าโปรเจกต์มีระบบ CIAM (Centralized Identity Management) เชื่อมต่ออยู่
    - ตรวจสอบสถานะ Git (`git status`) เสมอก่อนเริ่มงาน
 
+4. 🗺️ **อ่าน System Blueprint (`docs/blueprint/*.md`) ก่อนแก้สถาปัตยกรรม/API (CIAM v2.16.0):**
+   - ก่อนตอบคำถามเชิงสถาปัตยกรรม หรือแก้ไข API Route, Database Model, Service, Function หรือ Business Flow ให้อ่านไฟล์ที่เกี่ยวข้องใน `docs/blueprint/*.md` เพื่อยึดตามพิมพ์เขียวล่าสุด
+
+---
+
+## 📘 กฎบังคับ AI Docs-as-Code ("No Doc, No Done" — CIAM v2.16.0 หมวด I)
+
+ทุกครั้งที่มีการเพิ่มหรือแก้ไข **API Route, Database Model, Service, Function หรือ Business Flow**:
+1. **ต้องอัปเดตไฟล์ที่เกี่ยวข้องใน `docs/blueprint/*.md` (`01-architecture.md` .. `05-decisions-and-gotchas.md`) ให้ตรงกับโค้ดจริง 100% ก่อน `git commit`**
+2. **ห้ามใส่ Secret Key, Password, API Key, Token หรือ Connection String จริงลงใน `docs/blueprint/*.md` โดยเด็ดขาด** (ISO 27001 Zero-Secrets Rule — อ้างอิงได้เฉพาะชื่อ Environment Variable หรือคีย์ใน `system_settings`)
+
 ---
 
 ## ⚠️ กฎเหล็กและข้อตกลงการทำงาน 5 ข้อ (Mandatory Operating Agreement)
